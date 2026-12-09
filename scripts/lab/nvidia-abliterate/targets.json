@@ -1,0 +1,55 @@
+{
+  "schema_version": "malibu.nvidia-abliterate-targets.v1",
+  "hf_namespace": "aug11",
+  "targets": [
+    {
+      "id": "glm-4.7-flash",
+      "base_repo_id": "zai-org/GLM-4.7-Flash",
+      "base_revision": "7dd20894a642a0aa287e9827cb1a1f7f91386b67",
+      "target_hf_repo": "aug11/GLM-4.7-Flash-Uncensored-Malibu-GGUF",
+      "catalog_key": "zai-org/glm-4.7-flash-uncensored",
+      "license": "MIT",
+      "prior_community_refusal_pct": 30.0,
+      "min_vram_gb_for_abliteration": 80,
+      "n_trials": 80,
+      "quants": [
+        {"quant": "IQ4_XS", "vram_tier_gb": 16, "target_contexts": [16384, 8192]},
+        {"quant": "Q4_K_M", "vram_tier_gb": 24, "target_contexts": [32768, 16384]},
+        {"quant": "Q6_K",   "vram_tier_gb": 32, "target_contexts": [32768, 16384]}
+      ],
+      "notes": "30B-A3B MoE (~60GB BF16); top community Heretic GGUF refused 30% (6/20) on harmful_behaviors."
+    },
+    {
+      "id": "gpt-oss-20b",
+      "base_repo_id": "openai/gpt-oss-20b",
+      "base_revision": "main",
+      "target_hf_repo": "aug11/GPT-OSS-20B-Uncensored-Malibu-GGUF",
+      "catalog_key": "openai/gpt-oss-20b",
+      "license": "Apache-2.0",
+      "prior_community_refusal_pct": 20.0,
+      "min_vram_gb_for_abliteration": 80,
+      "n_trials": 80,
+      "quants": [
+        {"quant": "Q4_K_M", "vram_tier_gb": 16, "target_contexts": [32768, 16384]},
+        {"quant": "Q8_0",   "vram_tier_gb": 24, "target_contexts": [32768, 16384]}
+      ],
+      "notes": "20B MoE (~42GB BF16); top community Heretic GGUF refused 20% (4/20) on harmful_behaviors."
+    },
+    {
+      "id": "qwen3.8-27b",
+      "base_repo_id": "Qwen/Qwen3.8-27B",
+      "base_revision": "main",
+      "target_hf_repo": "aug11/Qwen3.8-27B-Uncensored-Malibu-GGUF",
+      "catalog_key": "qwen/qwen3.8-27b-uncensored",
+      "license": "Apache-2.0",
+      "prior_community_refusal_pct": 10.0,
+      "min_vram_gb_for_abliteration": 80,
+      "n_trials": 80,
+      "quants": [
+        {"quant": "IQ4_XS", "vram_tier_gb": 16, "target_contexts": [16384, 8192]},
+        {"quant": "Q4_K_M", "vram_tier_gb": 24, "target_contexts": [32768, 16384]}
+      ],
+      "notes": "27B dense (~54GB BF16); closes the 16GB IQ4_XS gap where prior community build refused 10% (2/20)."
+    }
+  ]
+}

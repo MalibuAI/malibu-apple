@@ -11,6 +11,14 @@ final class LaunchProviderController: ObservableObject {
         case trusted
     }
 
+    /// #2801 KPI milestones the controller observes; the first $0.01 comes
+    /// from the agent's earnings reads.
+    enum SetupMilestone: Equatable {
+        case installStarted
+        case modelLoaded
+        case firstRequestPassed
+    }
+
     enum Stage: Equatable {
         case idle
         case runningCLIInstall
@@ -34,6 +42,20 @@ final class LaunchProviderController: ObservableObject {
     /// step 6). With serve-first this is the starting model; nil when the
     /// installer printed no size (for example, the model was already here).
     @Published private(set) var startingModelDownloadBytes: Double?
+    /// Download totals printed during this install, in 0.1 GB steps.
+    private var downloadTotalsSeen: Set<Int> = []
+
+    static func downloadSizeKey(_ bytes: Double) -> Int {
+        Int((bytes / 107_374_182.4).rounded())
+    }
+
+    /// "Open Malibu" after a failed model test: the provider is installed and
+    /// attached, so Malibu should still reopen at login.
+    func continueAfterFailedModelTest() async {
+        if !loginItemRegisteredForSetup {
+            await registerLoginItemAtInstallStart()
+        }
+    }
     @Published var referralInput = ""
     @Published private(set) var referralInputAvailable = false
     @Published private(set) var referralAvailabilityChecked = false
@@ -71,6 +93,8 @@ final class LaunchProviderController: ObservableObject {
         var testLoadedModel: @MainActor () async -> ModelSelfTest.Outcome = { .passed }
         /// The attached provider holds buyer serving on battery.
         var batteryHeld: @MainActor () -> Bool = { false }
+        /// #2801 KPI: records one setup milestone in the local timeline.
+        var recordMilestone: @MainActor (SetupMilestone) -> Void = { _ in }
         var runLocalOnlySetup: @MainActor (
             String,
             @escaping @Sendable @MainActor (String) -> Void
@@ -133,7 +157,15 @@ final class LaunchProviderController: ObservableObject {
                         transport: LocalChatTransport()
                     )
                 },
-                batteryHeld: { agent?.snapshot.batteryHold ?? false }
+                batteryHeld: { agent?.snapshot.batteryHold ?? false },
+                recordMilestone: { milestone in
+                    let store = OnboardingTimelineStore.shared
+                    switch milestone {
+                    case .installStarted: store.recordInstallStart()
+                    case .modelLoaded: store.recordModelLoaded()
+                    case .firstRequestPassed: store.recordFirstRequestPassed()
+                    }
+                }
             )
         }
     }
@@ -314,6 +346,9 @@ final class LaunchProviderController: ObservableObject {
         do {
             stage = .runningCLIInstall
             installLogLines = []
+            if !repairExistingInstall {
+                dependencies.recordMilestone(.installStarted)
+            }
             await registerLoginItemAtInstallStart()
             if ProviderConfig.readLocalOnly() {
                 try? await ProviderConfig.clearLocalOnlyFlagViaControlSocketOrLocal()
@@ -410,11 +445,12 @@ final class LaunchProviderController: ObservableObject {
                     ?? ProviderLogDiagnostics.timeoutMessage(logHint: ProviderLogDiagnostics.logHint())
                 throw launchdMonitorUnavailableError(message: message)
             }
+            dependencies.recordMilestone(.modelLoaded)
             let model = dependencies.loadedModel() ?? dependencies.readConfigModel() ?? "installed"
             stage = .testingModel(model: model)
             switch await dependencies.testLoadedModel() {
             case .passed:
-                break
+                dependencies.recordMilestone(.firstRequestPassed)
             case .providerOutdated:
                 // An older provider cannot take a local test request; it goes
                 // live as before step 6 and Malibu offers the update.
@@ -584,6 +620,7 @@ final class LaunchProviderController: ObservableObject {
         installStartedAt = Date()
         installProgress = .starting
         startingModelDownloadBytes = nil
+        downloadTotalsSeen = []
         installProgressTask?.cancel()
         installProgressTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -600,7 +637,11 @@ final class LaunchProviderController: ObservableObject {
                 if let total = next.downloadTotalBytes
                     ?? CLIInstallRunner.ActivityMonitor.parseDownloadBytes(from: logLines)?.total,
                    total > 0 {
-                    self.startingModelDownloadBytes = total
+                    self.downloadTotalsSeen.insert(Self.downloadSizeKey(total))
+                    // More than one size means more than one download (a
+                    // sweep, or shards): the served model's size is unknown,
+                    // so show none rather than a wrong one.
+                    self.startingModelDownloadBytes = self.downloadTotalsSeen.count == 1 ? total : nil
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }

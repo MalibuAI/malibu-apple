@@ -805,7 +805,13 @@ enum InstalledProviderMonitor {
     static func isHealthyOrHeldOnBattery(port: Int) async -> Bool {
         if await isHealthy(port: port) { return true }
         guard let status = await fetchStatus(port: port, timeout: 3) else { return false }
-        return status.batteryHold && status.modelLoaded == true
+        return heldOnBatteryCountsAsRunning(batteryHold: status.batteryHold, modelLoaded: status.modelLoaded)
+    }
+
+    /// A battery hold counts only with the model loaded: a held provider
+    /// still starting, or with no model, is not running yet.
+    static func heldOnBatteryCountsAsRunning(batteryHold: Bool, modelLoaded: Bool?) -> Bool {
+        batteryHold && modelLoaded == true
     }
 
     static func fetchHealth(port: Int, timeout: TimeInterval = 2) async -> HealthSnapshot? {

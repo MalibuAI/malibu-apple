@@ -333,7 +333,12 @@ private struct OnboardingRootView: View {
                     if stage == "selfTest" {
                         // The provider is installed and attached; the Mac
                         // is usable while the model test is retried later.
-                        Button(OnboardingCopy.selfTestOpenAnyway) { onDone() }
+                        Button(OnboardingCopy.selfTestOpenAnyway) {
+                            Task {
+                                await controller.continueAfterFailedModelTest()
+                                onDone()
+                            }
+                        }
                     }
                     advancedFailureDisclosure(message: message)
                 }

@@ -628,6 +628,66 @@ final class LaunchProviderControllerTests: XCTestCase {
         XCTAssertEqual(harness.loginItemRegistrations, 0)
     }
 
+    func testSetupRecordsKPIMilestonesInOrder() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(milestones, [.installStarted, .modelLoaded, .firstRequestPassed])
+    }
+
+    func testAFailedModelTestRecordsNoFirstRequest() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        dependencies.testLoadedModel = { .failed("timed out") }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(milestones, [.installStarted, .modelLoaded])
+    }
+
+    /// "Open Malibu" after a failed test on a running provider found when the
+    /// window opened still registers the login item.
+    func testOpenAfterAFailedPassiveTestRegistersTheLoginItem() async {
+        let harness = Harness()
+        harness.localInstallSucceeded = true
+        harness.appIdentityConfigured = true
+        var dependencies = harness.dependencies()
+        dependencies.testLoadedModel = { .failed("timed out") }
+        let controller = LaunchProviderController(dependencies: dependencies)
+
+        await controller.refreshFromExistingInstall()
+        XCTAssertEqual(harness.loginItemRegistrations, 0)
+
+        await controller.continueAfterFailedModelTest()
+        XCTAssertEqual(harness.loginItemRegistrations, 1)
+        await controller.continueAfterFailedModelTest()
+        XCTAssertEqual(harness.loginItemRegistrations, 1)
+    }
+
+    func testOnlyOneDownloadSizeIsShown() {
+        let gib = 1_073_741_824.0
+        XCTAssertEqual(LaunchProviderController.downloadSizeKey(4.6 * gib), 46)
+        XCTAssertEqual(LaunchProviderController.downloadSizeKey(4.64 * gib), 46)
+        XCTAssertNotEqual(LaunchProviderController.downloadSizeKey(2.1 * gib), 46)
+    }
+
+    func testABatteryHoldCountsAsRunningOnlyWithTheModelLoaded() {
+        XCTAssertTrue(InstalledProviderMonitor.heldOnBatteryCountsAsRunning(batteryHold: true, modelLoaded: true))
+        XCTAssertFalse(InstalledProviderMonitor.heldOnBatteryCountsAsRunning(batteryHold: true, modelLoaded: false))
+        XCTAssertFalse(InstalledProviderMonitor.heldOnBatteryCountsAsRunning(batteryHold: true, modelLoaded: nil))
+        XCTAssertFalse(InstalledProviderMonitor.heldOnBatteryCountsAsRunning(batteryHold: false, modelLoaded: true))
+    }
+
     private func freshController(
         _ harness: Harness,
         replacementConfirmed: Bool = false

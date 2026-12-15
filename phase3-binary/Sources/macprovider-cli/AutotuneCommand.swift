@@ -113,7 +113,7 @@ struct AutotuneCommand: AsyncParsableCommand {
     @Flag(help: "With --recommend and --apply (or --prefetch --prefetch-receipt), re-tune a stale recommendation over every signed row that fits this Mac and switch only to a strictly better admitted model.")
     var upgrade = false
 
-    @Flag(help: "With --recommend --apply, serve first: benchmark paid-eligible rows smallest first and stop at the first admitted one; the provider's unattended upgrade runs the full sweep later (SPEC-023-R030).")
+    @Flag(help: "With --recommend --apply, serve first: benchmark paid-eligible rows smallest first and stop at the first admitted one; the provider's unattended upgrade runs the full sweep later.")
     var serveFirst = false
 
     @Flag(help: "With --upgrade, run as the provider's unattended check: wait for this provider's stagger offset after a catalog release, and retry the same catalog and binary at most once a day.")

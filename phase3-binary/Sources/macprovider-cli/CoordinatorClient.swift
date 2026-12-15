@@ -7565,7 +7565,7 @@ actor CoordinatorClient {
     /// the Mac sleep. Ends early when power returns or the process exits.
     private func finishBatteryDrain() async {
         while batteryHold, !stopped, !signalShutdownStarted, !Task.isCancelled {
-            if await providerStatus.waitUntilDrained(timeoutSeconds: drainTimeoutSeconds, cancellationAware: true) { break }
+            if await providerStatus.waitUntilDrained(timeoutSeconds: max(1, drainTimeoutSeconds), cancellationAware: true) { break }
         }
         guard batteryHold, !stopped, !signalShutdownStarted, !Task.isCancelled else { return }
         if !operatorPaused {
@@ -7573,6 +7573,8 @@ actor CoordinatorClient {
             setSleepAssertionDesired(false)
         }
         await providerStatus.setState(.unavailable, reason: servingHoldReason)
+        // Power may have returned during the await; its release owns the state.
+        guard batteryHold, !Task.isCancelled else { return }
         do {
             try await sendStateUpdate(state: nil, reason: servingHoldReason)
         } catch {

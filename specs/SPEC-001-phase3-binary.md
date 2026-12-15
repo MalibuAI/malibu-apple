@@ -27,7 +27,7 @@ skips the serving-proof boundary until power returns, like a paused one; the
 lifecycle record is not changed by a hold. `/v1/status` gains `battery_hold`;
 the watchdog (standalone and installer copies) does not treat a held provider
 as unhealthy, `provider verify` names the hold, and Malibu's post-update check
-accepts a held provider. No coordinator wire field, trust tier or attestation
+accepts a provider whose `/v1/status` reports a loaded model and the hold. No coordinator wire field, trust tier or attestation
 label changes.
 
 **Change log v1.9.69 (2026-12-10, Related: #2772):** FR-16: idle prewarm

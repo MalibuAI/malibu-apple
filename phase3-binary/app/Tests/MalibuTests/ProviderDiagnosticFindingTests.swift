@@ -430,6 +430,31 @@ final class ProviderDiagnosticFindingTests: XCTestCase {
         XCTAssertTrue(AgentSnapshotPresenter.knownAvailabilityCause(snapshot, at: now)?.contains("updating or restarting") == true)
     }
 
+    /// #2801 step 4: a battery hold is the reason routing is off, not a fault,
+    /// so the status the app builds on every poll still says so.
+    func testBatteryHoldIsNotAServeFault() {
+        let now = Date(timeIntervalSince1970: 1_788_249_600)
+        var snapshot = freshStatusSnapshot(now: now)
+        snapshot.state = .reconnecting
+        snapshot.networkState = "not_buyer_serving"
+        snapshot.coordinatorConnected = true
+        snapshot.batteryHold = true
+        snapshot.diagnosticFindings = ProviderDiagnosticFindingAggregator.aggregate(
+            snapshot: snapshot, providerLogLines: [], watchdogLogLines: [], now: now
+        )
+
+        XCTAssertFalse(snapshot.diagnosticFindings.contains { $0.signatureID == .serveUnresponsive })
+        XCTAssertEqual(AgentSnapshotPresenter.statusPill(snapshot).label, "Paused on battery")
+        XCTAssertEqual(MenuBarPresentation.statusLine(snapshot, localOnly: false), "Paused on battery")
+
+        // A real network outage under the hold is still reported.
+        snapshot.networkState = "network_offline"
+        let offline = ProviderDiagnosticFindingAggregator.aggregate(
+            snapshot: snapshot, providerLogLines: [], watchdogLogLines: [], now: now
+        )
+        XCTAssertTrue(offline.contains { $0.signatureID == .serveUnresponsive })
+    }
+
     private func freshStatusSnapshot(now: Date) -> AgentSnapshot {
         var snapshot = AgentSnapshot.empty
         snapshot.state = .serving

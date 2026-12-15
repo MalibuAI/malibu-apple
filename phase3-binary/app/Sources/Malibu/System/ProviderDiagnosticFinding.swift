@@ -219,6 +219,10 @@ enum ProviderDiagnosticFindingAggregator {
             ))
         }
         switch snapshot.networkState {
+        case "not_buyer_serving" where snapshot.batteryHold:
+            // #2801 step 4: the provider said it holds serving on battery;
+            // the missing routing is the hold, not a fault.
+            break
         case "not_buyer_serving", "buyer_serving_unknown", "network_offline", "coordinator_unavailable":
             findings.append(ProviderDiagnosticFinding(
                 signatureID: .serveUnresponsive,

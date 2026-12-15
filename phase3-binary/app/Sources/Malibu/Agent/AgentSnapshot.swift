@@ -2413,9 +2413,6 @@ enum AgentSnapshotPresenter {
         if s.lifecycleOperatorPaused == true || s.lifecycleState == "paused_by_operator" {
             return "Provider is paused. Choose Resume when ready."
         }
-        if s.batteryHold {
-            return batteryHoldDetail
-        }
         if s.lifecycleState == "loading_model" {
             return "The language model is loading. Customer work resumes automatically when loading completes."
         }

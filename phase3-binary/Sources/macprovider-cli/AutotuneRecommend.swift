@@ -6792,6 +6792,7 @@ struct AutotuneRecommendationBenchmarker {
                 results[modelKey] = cached
                 progress("paid-yield: \(step) reused cached probe for \(row.modelID)")
                 if serveFirst, Self.admitsServeFirst(modelKey: modelKey, benchmark: cached, request: request) {
+                    Self.keepOnlyServeFirstRow(modelKey, in: &results, diagnostics: &diagnostics)
                     stoppedEarly = index + 1 < plannedCount
                     progress("paid-yield: serving first with \(row.modelID); the full sweep runs later")
                     break candidateLoop
@@ -6948,6 +6949,7 @@ struct AutotuneRecommendationBenchmarker {
                     }
                     progress("paid-yield: \(step) done \(row.modelID) (tps=\(medianTPS.rounded6), ttft=\(recorded.ttftMS)ms)")
                     if serveFirst, Self.admitsServeFirst(modelKey: modelKey, benchmark: recorded, request: request) {
+                        Self.keepOnlyServeFirstRow(modelKey, in: &results, diagnostics: &diagnostics)
                         stoppedEarly = index + 1 < plannedCount
                         progress("paid-yield: serving first with \(row.modelID); the full sweep runs later")
                         break candidateLoop
@@ -6980,10 +6982,18 @@ struct AutotuneRecommendationBenchmarker {
         return BenchmarkOutcomes(benchmarks: results, diagnostics: diagnostics, stoppedEarly: stoppedEarly)
     }
 
+    /// The §4.1 8 GB preference, planned first on an 8 GB Mac.
+    static let preferred8GBCatalogKey = "prism-ml/ternary-bonsai-2-2b-mlx-2bit"
+
     /// SPEC-023-R030 serve-first order: only rows that pass every paid gate
-    /// that needs no benchmark, smallest memory need first (ties by key).
+    /// that needs no benchmark and carry their own rate-card row (the R029
+    /// switch rule refuses `default`-tier pricing), smallest memory need
+    /// first, ties by key; on an 8 GB Mac the §4.1 preferred row leads.
     static func serveFirstOrder(_ keys: [String], request: AutotuneRecommendRequest) -> [String] {
         let catalog = request.candidateCatalog
+        func leads(_ key: String) -> Bool {
+            request.hardware.memoryGB == 8 && key.lowercased() == preferred8GBCatalogKey
+        }
         return keys.filter { key in
             guard let row = catalog.rows[key], let demand = request.demandRank.rows[key] else { return false }
             return AutotuneRecommendEngine.passesPreBenchmarkGates(
@@ -6991,11 +7001,26 @@ struct AutotuneRecommendationBenchmarker {
                 demand: demand,
                 rateCardRow: request.rateCard.rowForRecommendation(modelKey: key)?.row,
                 hardware: request.hardware
-            )
+            ) && !AutotuneModelUpgrade.pricedByDefaultTier(modelKey: key, rateCard: request.rateCard)
         }.sorted { lhs, rhs in
+            if leads(lhs) != leads(rhs) { return leads(lhs) }
             let l = catalog.rows[lhs]!.minRAMGB, r = catalog.rows[rhs]!.minRAMGB
             return l == r ? lhs < rhs : l < r
         }
+    }
+
+    /// A serve-first stop selects exactly the row that cleared the gate: the
+    /// rows probed before it stay in the probe cache and keep a diagnostic,
+    /// but the engine sees only the stop row's benchmark.
+    static func keepOnlyServeFirstRow(
+        _ modelKey: String,
+        in results: inout [String: CandidateBenchmark],
+        diagnostics: inout [String: String]
+    ) {
+        for key in results.keys where key != modelKey && diagnostics[key] == nil {
+            diagnostics[key] = "not selected by serve-first: below the bench gate"
+        }
+        results = results.filter { $0.key == modelKey }
     }
 
     /// A serve-first stop: the row is paid-eligible with this benchmark and

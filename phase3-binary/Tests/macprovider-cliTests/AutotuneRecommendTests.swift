@@ -5590,6 +5590,48 @@ final class AutotuneRecommendTests: XCTestCase {
             request: request
         )
         XCTAssertEqual(order, ["a-small", key])
+
+        // A row priced only by the rate card's default tier is never served
+        // first: the R029 switch rule would never move to it either.
+        request.rateCard.rows["default"] = try XCTUnwrap(request.rateCard.rowForRecommendation(modelKey: key)?.row)
+        request.candidateCatalog.rows["c-default-priced"] = small
+        request.demandRank.rows["c-default-priced"] = request.demandRank.rows[key]
+        XCTAssertEqual(
+            AutotuneRecommendationBenchmarker.serveFirstOrder(["a-small", "c-default-priced", key], request: request),
+            ["a-small", key]
+        )
+    }
+
+    func testServeFirstPlansTheEightGBPreferenceFirst() throws {
+        let key = "qwen3-coder-30b-a3b-instruct"
+        var request = try makeRequest(modelKey: key)
+        let row = try XCTUnwrap(request.candidateCatalog.rows[key])
+        let bonsai = AutotuneRecommendationBenchmarker.preferred8GBCatalogKey
+        var small = row
+        small.minRAMGB = 2
+        var larger = row
+        larger.minRAMGB = 3
+        request.hardware.memoryGB = 8
+        for (k, r) in [("a-small", small), (bonsai, larger)] {
+            request.candidateCatalog.rows[k] = r
+            request.demandRank.rows[k] = request.demandRank.rows[key]
+            request.rateCard.rows[k] = try XCTUnwrap(request.rateCard.rowForRecommendation(modelKey: key)?.row)
+        }
+        XCTAssertEqual(
+            AutotuneRecommendationBenchmarker.serveFirstOrder(["a-small", bonsai], request: request),
+            [bonsai, "a-small"]
+        )
+    }
+
+    func testServeFirstStopKeepsOnlyTheStopRowsBenchmark() throws {
+        let request = try makeRequest()
+        let key = "qwen3-coder-30b-a3b-instruct"
+        let benchmark = try XCTUnwrap(request.benchmarks[key])
+        var results = ["below-gate": benchmark, key: benchmark]
+        var diagnostics: [String: String] = [:]
+        AutotuneRecommendationBenchmarker.keepOnlyServeFirstRow(key, in: &results, diagnostics: &diagnostics)
+        XCTAssertEqual(Array(results.keys), [key])
+        XCTAssertEqual(diagnostics["below-gate"], "not selected by serve-first: below the bench gate")
     }
 
     // SPEC-023-R030: serve-first stops at the first admitted row and reports
@@ -5619,12 +5661,15 @@ final class AutotuneRecommendTests: XCTestCase {
         let prober = RecordingStage1Prober(results: [
             artifactPath: .feasible(medianTPS: 500, p95TTFTMS: 100)
         ])
-        let benchmarker = AutotuneRecommendationBenchmarker(
+        var benchmarker = AutotuneRecommendationBenchmarker(
             artifactResolver: CachedModelArtifactResolver(hubRoot: hub),
             runnerFactory: { try CandidateProviderRunner(providerBinaryPath: "/bin/true") },
             prober: prober,
             safetySampler: StaticProbeSafetySampler()
         )
+        // The benchmark is as old as the request, so the §9 age check is real.
+        let requestTime = request.generatedAt
+        benchmarker.clock = { requestTime }
 
         let outcomes = try await benchmarker.benchmarks(
             request: request,

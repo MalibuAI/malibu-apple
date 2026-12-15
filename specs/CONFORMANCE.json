@@ -13875,7 +13875,6 @@
         "phase3-binary/Sources/macprovider-cli/AutotuneRecommend.swift:static func serveFirstOrder(",
         "phase3-binary/Sources/macprovider-cli/AutotuneRecommend.swift:static func admitsServeFirst(",
         "phase3-binary/Sources/macprovider-cli/AutotuneModelUpgrade.swift:static func serveFirstSweepDue(",
-        "phase3-binary/Sources/macprovider-cli/AutotuneModelUpgrade.swift:static func sweepStillOwed(",
         "phase3-binary/Sources/macprovider-cli/AutotuneModelUpgrade.swift:static func unattendedTriggerSuppression(",
         "phase3-binary/dist/install.sh:staged_cli_supports_serve_first"
       ],

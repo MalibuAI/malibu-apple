@@ -1364,7 +1364,10 @@ struct AutotuneCommand: AsyncParsableCommand {
             result = Self.disclosingInstalledOnlyEstimate(result)
         }
         result.probeDiagnostics = outcomes.diagnostics
+        // A run bounded by --candidate-models measures too little to settle
+        // a sweep a serve-first install still owes.
         result.partialSweep = outcomes.stoppedEarly
+            || (candidateModels != nil && (try? RecommendationStateStore.read())?.partialSweep == true)
         if !calibrationActive, !upgradeDecides {
             try RecommendationStateStore.write(result, benchmarks: request.benchmarks)
         }
@@ -1461,16 +1464,15 @@ struct AutotuneCommand: AsyncParsableCommand {
                 incumbentKey: upgradeIncumbentKey,
                 cachedBenchmarks: AutotuneProbeCacheStore().loadIdentityMatched(request: request)
             )
-            let measuredEveryPlannedRow = AutotuneModelUpgrade.measuredEveryPlannedRow(
-                plannedModelIDs: plannedModelIDs,
-                catalog: catalog.value,
-                benchmarks: request.benchmarks,
-                diagnostics: outcomes.diagnostics
-            )
             upgradeKeepToRecord = AutotuneModelUpgrade.recordsKeep(
                 decision,
                 wroteRow: selectedForConfig != nil,
-                measuredEveryPlannedRow: measuredEveryPlannedRow
+                measuredEveryPlannedRow: AutotuneModelUpgrade.measuredEveryPlannedRow(
+                    plannedModelIDs: plannedModelIDs,
+                    catalog: catalog.value,
+                    benchmarks: request.benchmarks,
+                    diagnostics: outcomes.diagnostics
+                )
             )
             applyingDonorFallback = false
             switch decision {
@@ -1489,12 +1491,6 @@ struct AutotuneCommand: AsyncParsableCommand {
                 result,
                 servedKey: selectedForConfig?.catalogKey ?? upgradeIncumbentKey,
                 benchmarks: request.benchmarks
-            )
-            // SPEC-023-R030: the sweep a serve-first install owes stays owed
-            // until an upgrade run measures every planned row.
-            result.partialSweep = AutotuneModelUpgrade.sweepStillOwed(
-                priorState: try? RecommendationStateStore.read(),
-                measuredEveryPlannedRow: measuredEveryPlannedRow
             )
         }
         // A switch clears `draft_model`: the incumbent's drafter does not
@@ -2229,15 +2225,20 @@ struct AutotuneCommand: AsyncParsableCommand {
             }
         }
         let resolvedConfig = try? ConfigLoader.load(cli: CLIOverrides(configPath: config))
+        // SPEC-023-R030: a serve-first install serves its starting model for
+        // a day before any upgrade run may stop it, stale or not; after that
+        // its full sweep is owed even while the recommendation reads fresh.
+        let priorState = try? RecommendationStateStore.read()
+        let owesServeFirstSweep = priorState?.partialSweep == true
+        let serveFirstSweepDue = AutotuneModelUpgrade.serveFirstSweepDue(state: priorState, now: Date())
+        if owesServeFirstSweep, !serveFirstSweepDue {
+            print("model_upgrade: serve_first_sweep_waiting; the starting model keeps serving")
+            return
+        }
         let status = await RecommendationFreshnessChecker(providerID: resolvedConfig?.providerID).status()
         switch status {
         case .fresh:
-            // SPEC-023-R030: a serve-first install's full sweep is owed even
-            // while its one-row recommendation reads as fresh.
-            guard AutotuneModelUpgrade.serveFirstSweepDue(
-                state: try? RecommendationStateStore.read(),
-                now: Date()
-            ) else {
+            guard serveFirstSweepDue else {
                 print("model_upgrade: recommendation_fresh")
                 return
             }
@@ -2302,6 +2303,10 @@ struct AutotuneCommand: AsyncParsableCommand {
                 writeRecord: { try AutotuneModelUpgrade.writeAttempt($0) }
             )
             switch gate {
+            case .kept where owesServeFirstSweep:
+                // A keep recorded for these inputs before this install does
+                // not cover the sweep the install still owes.
+                break
             case let .kept(since):
                 print("model_upgrade: kept the current model for these inputs at \(ISO8601DateFormatter.autotuneInternet.string(from: since)); nothing to re-check until they change")
                 return
@@ -2316,6 +2321,12 @@ struct AutotuneCommand: AsyncParsableCommand {
                 throw ExitCode(75)
             case .proceed:
                 break
+            }
+            // SPEC-023-R030: the serve checked power when it started this
+            // check; check again before anything is downloaded or stopped.
+            if SystemPowerSourceReporter().currentPowerSourceState() == .battery {
+                print("model_upgrade: skipped reason=on_battery; the current model keeps serving")
+                return
             }
         }
         let receipt = try await Self.modelUpgradePrefetchReceipt(

@@ -17,9 +17,12 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   passes the flag when the staged CLI supports it, unless
   `MACPROVIDER_CANDIDATE_MODELS` is set or `MACPROVIDER_SERVE_FIRST=0`. The
   owed sweep is the R029 upgrade: a `partial_sweep` recommendation that is
-  otherwise fresh is treated as due 24 hours after its benchmark, and the
-  flag clears only when an upgrade run measures every planned row. The
-  unattended trigger is suppressed on battery power (reason `on_battery`).
+  otherwise fresh becomes eligible 24 hours after its benchmark (no upgrade
+  run stops the provider before then, stale or not, and a recorded keep does
+  not skip it), and the first upgrade run that commits its decision clears
+  the flag. The
+  unattended trigger, and the unattended run again before it downloads or
+  stops anything, skip on battery power (reason `on_battery`).
   Hardware evidence, `--freshness-check` and the §9 freshness rules are
   unchanged.
 - **v0.22.61 (2026-12-05)** — One-release intake. §16.3: a new key MAY be
@@ -3809,28 +3812,49 @@ use it.
 A fresh install MUST NOT wait for the full paid-yield sweep before it serves.
 
 1. **Plan.** `autotune --recommend --apply --serve-first` plans only rows
-   that pass the pre-benchmark §5 gates (the R029 step 1 predicate), ordered
-   by `min_ram_gb` ascending, ties by catalog key. It cannot be combined with
+   that pass the pre-benchmark §5 gates (the R029 step 1 predicate) and have
+   their own rate-card row (not the `default` tier, which R029 also refuses
+   for a switch), ordered by `min_ram_gb` ascending, ties by catalog key; on
+   an 8 GB Mac the §4.1 preferred row is planned first. It cannot be combined with
    `--upgrade`, `--donor-mode`, `--check-only`, `--installed-only`,
    `--prefetch`, `--prefetch-receipt`, `--freshness-check` or
    `--candidate-models`; `--max-model-size` still bounds it.
 2. **Stop.** The run stops after the first row whose benchmark (fresh, or a
    cached probe admitted under §9) is paid-eligible under §5 and clears the
-   R029 step 5 bench gate. When no planned row qualifies, every planned row
-   is probed, as without the flag. The selection, apply, state and hardware
+   R029 step 5 bench gate. The selection then sees only that row's
+   benchmark, so the served row is the one that cleared the gate; rows
+   probed before it keep a diagnostic and their cached probes. When no
+   planned row qualifies, every planned row is probed; rows outside the plan
+   are not probed, since they cannot be selected for paid serving. The donor
+   fallback runs without the flag. The selection, apply, state and hardware
    evidence steps are unchanged.
 3. **Owed sweep.** A run that stopped before probing every planned row
    stores `partial_sweep: true` in `last-recommendation.json`; the field is
    omitted otherwise. The §9 freshness rules and `--freshness-check` ignore
-   it. `autotune --recommend --upgrade` treats a fresh `partial_sweep`
-   recommendation as stale once 24 hours have passed since its benchmark
-   (`benchmark_generated_at`, else `generated_at`); before that it exits as
-   fresh. An upgrade run clears the flag only when it measured every planned
-   row; otherwise it stores the flag again.
+   it, and a run bounded by `--candidate-models` keeps a flag already set.
+   While `partial_sweep` is set, `autotune --recommend --upgrade` exits
+   without stopping or downloading anything until 24 hours have passed since
+   the recommendation's `generated_at`, stale or not. After that the sweep becomes eligible even if the recommendation
+   reads fresh, and a keep recorded for the same inputs does not skip it.
+   The R029 stagger, retry, idle and switch rules still apply, so it starts
+   between 24 hours and about 78 hours after install (the 48-hour stagger is
+   anchored when the gate first runs, plus up to one 6-hour tick); idle means
+   no buyer request in flight or queued. The first upgrade run that commits its decision (switch or keep)
+   stores the recommendation without the flag, as R029 does for a stale one;
+   a run that fails before committing leaves the flag and retries under the
+   R029 once-a-day rule.
 4. **Power.** The serve's unattended upgrade trigger MUST NOT start a check
    while the Mac runs on battery (suppression reason `on_battery`), whatever
-   `pause_on_battery` says.
-5. **Installer.** On the fresh path the installer passes `--serve-first`
+   `pause_on_battery` says, and the unattended run MUST check again after its
+   gate and before it downloads or stops anything.
+5. **Admission.** The starting model's hardware evidence covers only the
+   rows probed. When the owed sweep switches to a row above that evidence's
+   admission ceiling, the coordinator refuses the provider's hello with
+   `autotune_model_cap_exceeded` until the new evidence is verified; the CLI
+   treats that refusal as non-fatal and keeps reconnecting, as after any
+   R029 switch. Showing that wait and reconnecting on verification are
+   #2801 follow-ups, not part of this requirement.
+6. **Installer.** On the fresh path the installer passes `--serve-first`
    when the staged CLI's `autotune --help` lists it, unless
    `MACPROVIDER_CANDIDATE_MODELS` is set, an upgrade re-tune is running, or
    `MACPROVIDER_SERVE_FIRST=0`. Retries and the donor fallback are unchanged.

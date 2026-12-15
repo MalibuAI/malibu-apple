@@ -102,4 +102,9 @@ out="$(MACPROVIDER_CANDIDATE_MODELS=org/model run_case 1)"
 has_flag "$out" && fail "explicit candidate models must not serve first; got [$out]"
 echo "ok: explicit candidate models keep their own bound"
 
+: > "$TMP/receipt.json"
+out="$(AUTOTUNE_UPGRADE_CANDIDATE_MODEL_ID=org/model AUTOTUNE_PREFETCH_RECEIPT_PATH="$TMP/receipt.json" run_case 1)"
+has_flag "$out" && fail "an upgrade re-tune must not serve first; got [$out]"
+echo "ok: an upgrade re-tune keeps its receipt-bound sweep"
+
 echo "PASS: install_serve_first"

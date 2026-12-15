@@ -206,28 +206,24 @@ enum AutotuneModelUpgrade {
         return outcome.artifacts.sorted { $0.modelKey < $1.modelKey }
     }
 
+    /// SPEC-023-R030: how long a serve-first install serves on its starting
+    /// model before the owed full sweep may stop it.
+    static let serveFirstSweepDelay: TimeInterval = 24 * 60 * 60
+
+    /// True when a serve-first install still owes its full sweep and its
+    /// recommendation is at least `serveFirstSweepDelay` old.
+    static func serveFirstSweepDue(state: LastRecommendationState?, now: Date) -> Bool {
+        guard let state, state.partialSweep else { return false }
+        // Anchored on when the recommendation was made, not on its benchmark:
+        // a reused cached probe can be days older than the install.
+        return now.timeIntervalSince(state.generatedAt) >= serveFirstSweepDelay
+    }
+
     /// R029 step 5: measured catalog bench gates are hard for an automatic
     /// switch. Unmeasured advisory rows (`never_benched`, `runtime_validated_only`)
     /// are instead checked against a hard runtime SLA floor (zero swap/thermal
     /// throttle, minimum viable sustained TPS, and bounded 4k TTFT) so uncalibrated
     /// defaults do not block working challengers on Tier B/C Macs.
-    /// SPEC-023-R030: how long a serve-first install serves on its starting
-    /// model before the owed full sweep may stop it.
-    static let serveFirstSweepDelay: TimeInterval = 24 * 60 * 60
-
-    /// True when a serve-first install still owes its full sweep and has
-    /// served its starting model for at least `serveFirstSweepDelay`.
-    static func serveFirstSweepDue(state: LastRecommendationState?, now: Date) -> Bool {
-        guard let state, state.partialSweep else { return false }
-        let since = state.benchmarkGeneratedAt ?? state.generatedAt
-        return now.timeIntervalSince(since) >= serveFirstSweepDelay
-    }
-
-    /// An upgrade run keeps an owed sweep owed unless it measured every row.
-    static func sweepStillOwed(priorState: LastRecommendationState?, measuredEveryPlannedRow: Bool) -> Bool {
-        priorState?.partialSweep == true && !measuredEveryPlannedRow
-    }
-
     static func clearsHardBenchGate(_ benchmark: CandidateBenchmark?, row: CandidateCatalog.Row?) -> Bool {
         guard let benchmark, let row else { return false }
         guard !benchmark.swapDetected,

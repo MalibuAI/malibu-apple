@@ -12038,9 +12038,8 @@ own_macprovider_cli_holds_live_port() {
   return 1
 }
 
-# A staged release older than SPEC-023-R029 has no `autotune --upgrade`; an
-# installer pinned to such a release keeps the incumbent-only re-tune. The help
-# text is captured first so a pipe cannot fail the probe under pipefail.
+# SPEC-023-R030: a staged release without `--serve-first` keeps the full
+# sweep before service start.
 staged_cli_supports_serve_first() {
   local help_text
   help_text="$(run_macprovider_cli_with_amfi_retry autotune --help 2>/dev/null)" || return 1
@@ -12050,6 +12049,9 @@ staged_cli_supports_serve_first() {
   return 1
 }
 
+# A staged release older than SPEC-023-R029 has no `autotune --upgrade`; an
+# installer pinned to such a release keeps the incumbent-only re-tune. The help
+# text is captured first so a pipe cannot fail the probe under pipefail.
 staged_cli_supports_model_upgrade() {
   local help_text
   help_text="$(run_macprovider_cli_with_amfi_retry autotune --help 2>/dev/null)" || return 1

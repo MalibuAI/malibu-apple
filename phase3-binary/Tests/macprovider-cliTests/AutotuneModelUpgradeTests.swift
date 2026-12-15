@@ -1303,8 +1303,7 @@ extension AutotuneModelUpgradeTests {
         XCTAssertEqual(AutotuneModelUpgrade.readAttempt(from: url), record)
     }
 
-    // SPEC-023-R030: a serve-first install's owed sweep waits a day, and an
-    // upgrade run that misses a planned row keeps it owed.
+    // SPEC-023-R030: a serve-first install's owed sweep waits a day.
     func testServeFirstSweepIsDueADayAfterTheStartingBenchmark() {
         let benchmarked = Date(timeIntervalSince1970: 1_800_000_000)
         var state = LastRecommendationState(
@@ -1318,13 +1317,11 @@ extension AutotuneModelUpgradeTests {
         XCTAssertFalse(AutotuneModelUpgrade.serveFirstSweepDue(state: state, now: benchmarked.addingTimeInterval(3 * 86_400)))
         state.partialSweep = true
         XCTAssertFalse(AutotuneModelUpgrade.serveFirstSweepDue(state: state, now: benchmarked.addingTimeInterval(86_399)))
+        // Anchored on the recommendation, not an older reused benchmark.
+        state.benchmarkGeneratedAt = benchmarked.addingTimeInterval(-5 * 86_400)
+        XCTAssertFalse(AutotuneModelUpgrade.serveFirstSweepDue(state: state, now: benchmarked.addingTimeInterval(3_600)))
         XCTAssertTrue(AutotuneModelUpgrade.serveFirstSweepDue(state: state, now: benchmarked.addingTimeInterval(86_400)))
         XCTAssertFalse(AutotuneModelUpgrade.serveFirstSweepDue(state: nil, now: benchmarked))
-
-        XCTAssertTrue(AutotuneModelUpgrade.sweepStillOwed(priorState: state, measuredEveryPlannedRow: false))
-        XCTAssertFalse(AutotuneModelUpgrade.sweepStillOwed(priorState: state, measuredEveryPlannedRow: true))
-        state.partialSweep = false
-        XCTAssertFalse(AutotuneModelUpgrade.sweepStillOwed(priorState: state, measuredEveryPlannedRow: false))
     }
 
     func testUnattendedTriggerIsSuppressedOnBattery() {

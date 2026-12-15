@@ -78,10 +78,13 @@ struct OnboardingTimeline: Codable, Equatable {
         return true
     }
 
-    /// A new fresh setup replaces an earlier timeline, which belonged to
-    /// another setup on this Mac. The first time setup appeared is kept.
+    /// A new fresh setup replaces an earlier timeline that got as far as a
+    /// loaded model: that was another setup on this Mac. An earlier timeline
+    /// that never loaded is this setup's earlier attempt and continues (an
+    /// install that fails before the invite step leaves no identity behind).
+    /// The first time setup appeared is kept.
     mutating func startNewSetup() -> Bool {
-        guard installStartedAt != nil else { return false }
+        guard modelLoadedAt != nil else { return false }
         self = OnboardingTimeline(appFirstOpenedAt: appFirstOpenedAt)
         return true
     }

@@ -233,9 +233,11 @@ final class LaunchProviderController: ObservableObject {
                 await launchViaCLIInstall(referralCode: nil, replacingIncumbentProvider: false)
                 return
             }
-            // No identity at all: a new setup (a failed earlier attempt
-            // always leaves its identity in config). An identity with an
-            // unfinished measured setup: a later attempt of that setup.
+            // No identity at all: a fresh setup. It replaces an earlier
+            // timeline only if that one loaded its model (another setup);
+            // an unfinished one continues. An identity with an unfinished
+            // measured setup (a failure after the invite step leaves it in
+            // config): a later attempt of that setup.
             let identityConfigured = dependencies.providerIdentityConfigured()
             let startsNewSetup = !identityConfigured && !measuringFreshSetup
             await launchViaCLIInstall(

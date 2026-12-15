@@ -109,6 +109,17 @@ final class OnboardingTimelineTests: XCTestCase {
         XCTAssertFalse(empty.startNewSetup())
     }
 
+    /// An attempt that failed before the model loaded (for example during
+    /// the download) leaves no identity; the next attempt continues it.
+    func testAnUnfinishedTimelineContinuesIntoTheNextSetup() {
+        var timeline = OnboardingTimeline()
+        _ = timeline.recordInstallStart(at: start)
+        XCTAssertFalse(timeline.startNewSetup())
+        XCTAssertTrue(timeline.recordInstallStart(at: start.addingTimeInterval(86_400)))
+        XCTAssertEqual(timeline.installStartedAt, start)
+        XCTAssertEqual(timeline.installAttempts, 2)
+    }
+
     @MainActor
     func testTheStoreKeepsTheTimelineAcrossLaunchesAndHoldsOnlyDates() throws {
         let directory = FileManager.default.temporaryDirectory

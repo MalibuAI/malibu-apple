@@ -82,6 +82,10 @@ final class LaunchProviderController: ObservableObject {
         /// A provider identity is already configured on this Mac: an
         /// uninstall keeps it and the installer reuses it, with its earnings.
         var providerIdentityConfigured: @MainActor () -> Bool = { false }
+        /// A measured fresh setup started earlier never got its model loaded.
+        /// A failed first attempt leaves its never-used identity in config,
+        /// so a later attempt is still that same fresh setup.
+        var unfinishedFreshSetupRecorded: @MainActor () -> Bool = { false }
         var runLocalOnlySetup: @MainActor (
             String,
             @escaping @Sendable @MainActor (String) -> Void
@@ -153,7 +157,19 @@ final class LaunchProviderController: ObservableObject {
                     case .selfTestPassed: store.recordSelfTestPassed()
                     }
                 },
-                providerIdentityConfigured: { ProviderConfig.readProviderID() != nil }
+                providerIdentityConfigured: {
+                    // The installer reuses an identity from config or from
+                    // the separate provider_id file next to it.
+                    let idFile = ProviderPaths.current.configFile
+                        .deletingLastPathComponent()
+                        .appendingPathComponent("provider_id")
+                    return ProviderConfig.readProviderID() != nil
+                        || FileManager.default.fileExists(atPath: idFile.path)
+                },
+                unfinishedFreshSetupRecorded: {
+                    let timeline = OnboardingTimelineStore.shared.timeline
+                    return timeline.installStartedAt != nil && timeline.modelLoadedAt == nil
+                }
             )
         }
     }
@@ -217,6 +233,7 @@ final class LaunchProviderController: ObservableObject {
                 referralCode: referralCode,
                 replacingIncumbentProvider: false,
                 freshSetup: !dependencies.providerIdentityConfigured()
+                    || dependencies.unfinishedFreshSetupRecorded()
             )
             return
         }

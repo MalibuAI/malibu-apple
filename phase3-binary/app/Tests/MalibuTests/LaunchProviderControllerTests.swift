@@ -688,6 +688,23 @@ final class LaunchProviderControllerTests: XCTestCase {
         return milestones
     }
 
+    /// A failed first attempt leaves its never-used identity in config; a
+    /// later attempt (another window or session) is the same fresh setup.
+    func testALaterAttemptOfAnUnfinishedFreshSetupIsMeasured() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        dependencies.providerIdentityConfigured = { true }
+        dependencies.unfinishedFreshSetupRecorded = { true }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(milestones, [.installStarted, .modelLoaded, .selfTestPassed])
+    }
+
     /// Restarting a provider already on this Mac, or attaching to a running
     /// one, is not a new provider: nothing is measured.
     func testAnExistingProviderIsNotMeasured() async {

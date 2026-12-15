@@ -63,22 +63,18 @@ enum OnboardingCopy {
     }
 
     /// The starting model with its RAM fit from the signed catalog, when the
-    /// catalog has its row, and the download size the installer printed for
-    /// it (#2801 step 6).
+    /// catalog has its row (#2801 step 6). The download size shows in the
+    /// progress line while the model downloads; the install log cannot tell
+    /// which download was the served model, so it is not repeated here.
     static func startingModelLine(
         model: String,
         rows: [MalibuModelRow],
-        ramGB: Int,
-        downloadBytes: Double?
+        ramGB: Int
     ) -> String {
         let row = rows.first { $0.id == model || $0.displayID == model || $0.warmLoadModelID == model }
         var parts = ["\(liveDetailPrefix) \(model)"]
         if row?.fit == "fits" {
             parts.append("Fits this Mac (\(ramGB) GB)")
-        }
-        if let downloadBytes, downloadBytes > 0 {
-            let gigabytes = (downloadBytes / 1_073_741_824).formatted(.number.precision(.fractionLength(1)))
-            parts.append("\(gigabytes) GB download")
         }
         return parts.joined(separator: " · ") + "."
     }
@@ -173,6 +169,8 @@ private struct OnboardingRootView: View {
         }
         .padding(28)
         .frame(minWidth: 460, minHeight: 560)
+        // #2801 KPI: the first time setup appears (written once, local only).
+        .onAppear { OnboardingTimelineStore.shared.recordAppOpened() }
         // Download sizes for the local picker come from the signed catalog.
         .task {
             await models.refresh(
@@ -285,8 +283,7 @@ private struct OnboardingRootView: View {
                     detail: OnboardingCopy.startingModelLine(
                         model: model,
                         rows: models.rows,
-                        ramGB: LocalStarterModel.currentMacRAMGB(),
-                        downloadBytes: controller.startingModelDownloadBytes
+                        ramGB: LocalStarterModel.currentMacRAMGB()
                     )
                 ) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -333,7 +330,12 @@ private struct OnboardingRootView: View {
                     if stage == "selfTest" {
                         // The provider is installed and attached; the Mac
                         // is usable while the model test is retried later.
-                        Button(OnboardingCopy.selfTestOpenAnyway) { onDone() }
+                        Button(OnboardingCopy.selfTestOpenAnyway) {
+                            Task {
+                                await controller.continueAfterFailedModelTest()
+                                onDone()
+                            }
+                        }
                     }
                     advancedFailureDisclosure(message: message)
                 }

@@ -2077,7 +2077,7 @@ final class AgentSnapshotPresenterTests: XCTestCase {
                 OnboardingCopy.installedOnBatteryTitle,
                 OnboardingCopy.installedOnBatteryDetail("org/model"),
                 OnboardingCopy.loginItemNotAdded("Login Items are off"),
-                OnboardingCopy.startingModelLine(model: "org/model", rows: [], ramGB: 16, downloadBytes: nil),
+                OnboardingCopy.startingModelLine(model: "org/model", rows: [], ramGB: 16),
                 OnboardingCopy.idleDetail,
                 OnboardingCopy.installingFallback,
                 OnboardingCopy.importingProviderAccess,

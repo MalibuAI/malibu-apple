@@ -628,6 +628,142 @@ final class LaunchProviderControllerTests: XCTestCase {
         XCTAssertEqual(harness.loginItemRegistrations, 0)
     }
 
+    func testSetupRecordsKPIMilestonesInOrder() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(milestones, [.newFreshSetup, .installStarted, .modelLoaded, .selfTestPassed])
+    }
+
+    func testAFailedModelTestRecordsNoFirstRequest() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        dependencies.testLoadedModel = { .failed("timed out") }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(milestones, [.newFreshSetup, .installStarted, .modelLoaded])
+    }
+
+    /// A fresh setup that fails after the provider was configured is retried
+    /// through the incumbent path; it is still the same measured setup.
+    func testARetryAfterAPartialFreshInstallIsStillMeasured() async {
+        // The provider is running by the retry: Malibu reconnects to it.
+        let running = await retriedFreshSetup(providerRunningAtRetry: true)
+        XCTAssertEqual(running, [.newFreshSetup, .installStarted, .modelLoaded, .selfTestPassed])
+        // Not running: the retry reinstalls through the incumbent path and
+        // counts as a second attempt.
+        let stopped = await retriedFreshSetup(providerRunningAtRetry: false)
+        XCTAssertEqual(stopped, [.newFreshSetup, .installStarted, .installStarted, .modelLoaded, .selfTestPassed])
+    }
+
+    private func retriedFreshSetup(providerRunningAtRetry: Bool) async -> [LaunchProviderController.SetupMilestone] {
+        let harness = Harness()
+        harness.attachHealthy = false
+        harness.markLocalInstallSucceededAfterInstall = providerRunningAtRetry
+        var dependencies = harness.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+        guard case .failed = controller.stage else {
+            XCTFail("attach must fail first")
+            return milestones
+        }
+        harness.attachHealthy = true
+        harness.restartSafeIncumbentPresent = true
+        await controller.retry()
+        return milestones
+    }
+
+    /// A failed first attempt leaves its never-used identity in config; a
+    /// later attempt (another window or session) is the same fresh setup.
+    func testALaterAttemptOfAnUnfinishedFreshSetupIsMeasured() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        dependencies.providerIdentityConfigured = { true }
+        dependencies.unfinishedFreshSetupRecorded = { true }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(milestones, [.installStarted, .modelLoaded, .selfTestPassed])
+    }
+
+    /// Restarting a provider already on this Mac, or attaching to a running
+    /// one, is not a new provider: nothing is measured.
+    func testAnExistingProviderIsNotMeasured() async {
+        let restart = Harness()
+        restart.restartSafeIncumbentPresent = true
+        var dependencies = restart.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        let restarted = LaunchProviderController(dependencies: dependencies)
+        restarted.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+        await restarted.launch()
+
+        let attach = Harness()
+        attach.localInstallSucceeded = true
+        attach.appIdentityConfigured = true
+        var attachDependencies = attach.dependencies()
+        attachDependencies.recordMilestone = { milestones.append($0) }
+        await LaunchProviderController(dependencies: attachDependencies).refreshFromExistingInstall()
+
+        // An uninstall keeps the provider identity and the installer reuses
+        // it with its earnings: not a new provider either.
+        let reinstall = Harness()
+        var reinstallDependencies = reinstall.dependencies()
+        reinstallDependencies.recordMilestone = { milestones.append($0) }
+        reinstallDependencies.providerIdentityConfigured = { true }
+        let reinstalled = LaunchProviderController(dependencies: reinstallDependencies)
+        reinstalled.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+        await reinstalled.launch()
+        XCTAssertEqual(reinstall.cliInstallRuns, 1)
+
+        XCTAssertEqual(milestones, [])
+    }
+
+    /// "Open Malibu" after a failed test on a running provider found when the
+    /// window opened still registers the login item.
+    func testOpenAfterAFailedPassiveTestRegistersTheLoginItem() async {
+        let harness = Harness()
+        harness.localInstallSucceeded = true
+        harness.appIdentityConfigured = true
+        var dependencies = harness.dependencies()
+        dependencies.testLoadedModel = { .failed("timed out") }
+        let controller = LaunchProviderController(dependencies: dependencies)
+
+        await controller.refreshFromExistingInstall()
+        XCTAssertEqual(harness.loginItemRegistrations, 0)
+
+        await controller.continueAfterFailedModelTest()
+        XCTAssertEqual(harness.loginItemRegistrations, 1)
+        await controller.continueAfterFailedModelTest()
+        XCTAssertEqual(harness.loginItemRegistrations, 1)
+    }
+
+    func testABatteryHoldCountsAsRunningOnlyWithTheModelLoaded() {
+        XCTAssertTrue(InstalledProviderMonitor.heldOnBatteryCountsAsRunning(batteryHold: true, modelLoaded: true))
+        XCTAssertFalse(InstalledProviderMonitor.heldOnBatteryCountsAsRunning(batteryHold: true, modelLoaded: false))
+        XCTAssertFalse(InstalledProviderMonitor.heldOnBatteryCountsAsRunning(batteryHold: true, modelLoaded: nil))
+        XCTAssertFalse(InstalledProviderMonitor.heldOnBatteryCountsAsRunning(batteryHold: false, modelLoaded: true))
+    }
+
     private func freshController(
         _ harness: Harness,
         replacementConfirmed: Bool = false

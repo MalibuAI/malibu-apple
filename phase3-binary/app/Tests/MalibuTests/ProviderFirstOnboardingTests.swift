@@ -67,12 +67,8 @@ final class ProviderFirstOnboardingTests: XCTestCase {
 
     func testStartingModelLineWithoutACatalogRowNamesTheModel() {
         XCTAssertEqual(
-            OnboardingCopy.startingModelLine(model: "org/model", rows: [], ramGB: 16, downloadBytes: nil),
+            OnboardingCopy.startingModelLine(model: "org/model", rows: [], ramGB: 16),
             "Using org/model."
-        )
-        XCTAssertEqual(
-            OnboardingCopy.startingModelLine(model: "org/model", rows: [], ramGB: 16, downloadBytes: 4.6 * 1_073_741_824),
-            d("Using org/model · 4§6 GB download.")
         )
         XCTAssertEqual(
             OnboardingCopy.earnStartingModelLine(ramGB: 16),

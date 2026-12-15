@@ -11,6 +11,17 @@ final class LaunchProviderController: ObservableObject {
         case trusted
     }
 
+    /// #2801 KPI milestones the controller observes; the first $0.01 comes
+    /// from the agent's earnings reads.
+    enum SetupMilestone: Equatable {
+        /// A new fresh setup (no provider identity on this Mac): any earlier
+        /// timeline belongs to another setup and is replaced.
+        case newFreshSetup
+        case installStarted
+        case modelLoaded
+        case selfTestPassed
+    }
+
     enum Stage: Equatable {
         case idle
         case runningCLIInstall
@@ -30,10 +41,6 @@ final class LaunchProviderController: ObservableObject {
     @Published private(set) var installLogLines: [String] = []
     @Published private(set) var installProgress: CLIInstallRunner.InstallProgress?
     @Published private(set) var installStartedAt: Date?
-    /// The model download's total size as the installer printed it (#2801
-    /// step 6). With serve-first this is the starting model; nil when the
-    /// installer printed no size (for example, the model was already here).
-    @Published private(set) var startingModelDownloadBytes: Double?
     @Published var referralInput = ""
     @Published private(set) var referralInputAvailable = false
     @Published private(set) var referralAvailabilityChecked = false
@@ -46,6 +53,8 @@ final class LaunchProviderController: ObservableObject {
     /// Set once this setup has asked for the login item, so a passive attach
     /// registers it at Live and a user-started setup is not asked twice.
     private var loginItemRegisteredForSetup = false
+    /// This run started a fresh setup, so its milestones count for the KPI.
+    private var measuringFreshSetup = false
 
     struct Dependencies {
         var localInstallSucceeded: @MainActor () async -> Bool
@@ -71,6 +80,15 @@ final class LaunchProviderController: ObservableObject {
         var testLoadedModel: @MainActor () async -> ModelSelfTest.Outcome = { .passed }
         /// The attached provider holds buyer serving on battery.
         var batteryHeld: @MainActor () -> Bool = { false }
+        /// #2801 KPI: records one setup milestone in the local timeline.
+        var recordMilestone: @MainActor (SetupMilestone) -> Void = { _ in }
+        /// A provider identity is already configured on this Mac: an
+        /// uninstall keeps it and the installer reuses it, with its earnings.
+        var providerIdentityConfigured: @MainActor () -> Bool = { false }
+        /// A measured fresh setup started earlier never got its model loaded.
+        /// A failed first attempt leaves its never-used identity in config,
+        /// so a later attempt is still that same fresh setup.
+        var unfinishedFreshSetupRecorded: @MainActor () -> Bool = { false }
         var runLocalOnlySetup: @MainActor (
             String,
             @escaping @Sendable @MainActor (String) -> Void
@@ -133,7 +151,29 @@ final class LaunchProviderController: ObservableObject {
                         transport: LocalChatTransport()
                     )
                 },
-                batteryHeld: { agent?.snapshot.batteryHold ?? false }
+                batteryHeld: { agent?.snapshot.batteryHold ?? false },
+                recordMilestone: { milestone in
+                    let store = OnboardingTimelineStore.shared
+                    switch milestone {
+                    case .newFreshSetup: store.startNewSetup()
+                    case .installStarted: store.recordInstallStart()
+                    case .modelLoaded: store.recordModelLoaded()
+                    case .selfTestPassed: store.recordSelfTestPassed()
+                    }
+                },
+                providerIdentityConfigured: {
+                    // The installer reuses an identity from config or from
+                    // the separate provider_id file next to it.
+                    let idFile = ProviderPaths.current.configFile
+                        .deletingLastPathComponent()
+                        .appendingPathComponent("provider_id")
+                    return ProviderConfig.readProviderID() != nil
+                        || FileManager.default.fileExists(atPath: idFile.path)
+                },
+                unfinishedFreshSetupRecorded: {
+                    let timeline = OnboardingTimelineStore.shared.timeline
+                    return timeline.installStartedAt != nil && timeline.modelLoadedAt == nil
+                }
             )
         }
     }
@@ -193,7 +233,19 @@ final class LaunchProviderController: ObservableObject {
                 await launchViaCLIInstall(referralCode: nil, replacingIncumbentProvider: false)
                 return
             }
-            await launchViaCLIInstall(referralCode: referralCode, replacingIncumbentProvider: false)
+            // No identity at all: a fresh setup. It replaces an earlier
+            // timeline only if that one loaded its model (another setup);
+            // an unfinished one continues. An identity with an unfinished
+            // measured setup (a failure after the invite step leaves it in
+            // config): a later attempt of that setup.
+            let identityConfigured = dependencies.providerIdentityConfigured()
+            let startsNewSetup = !identityConfigured && !measuringFreshSetup
+            await launchViaCLIInstall(
+                referralCode: referralCode,
+                replacingIncumbentProvider: false,
+                freshSetup: !identityConfigured || dependencies.unfinishedFreshSetupRecorded(),
+                startsNewFreshSetup: startsNewSetup
+            )
             return
         }
 
@@ -226,6 +278,14 @@ final class LaunchProviderController: ObservableObject {
     func refreshReferralInputAvailability() async {
         referralInputAvailable = await dependencies.referralInputAvailable()
         referralAvailabilityChecked = true
+    }
+
+    /// "Open Malibu" after a failed model test: the provider is installed and
+    /// attached, so Malibu should still reopen at login.
+    func continueAfterFailedModelTest() async {
+        if !loginItemRegisteredForSetup {
+            await registerLoginItemAtInstallStart()
+        }
     }
 
     func retry() async {
@@ -307,13 +367,26 @@ final class LaunchProviderController: ObservableObject {
     private func launchViaCLIInstall(
         referralCode: String?,
         replacingIncumbentProvider: Bool,
-        repairExistingInstall: Bool = false
+        repairExistingInstall: Bool = false,
+        freshSetup: Bool = false,
+        startsNewFreshSetup: Bool = false
     ) async {
         beginInstallProgressWatch()
         defer { endInstallProgressWatch() }
         do {
             stage = .runningCLIInstall
             installLogLines = []
+            // Only a fresh setup (no provider configured on this Mac) is
+            // measured. Once started it stays measured for this window: a
+            // retry after a partial install finds the new provider configured
+            // and takes the incumbent path, but it is the same setup.
+            measuringFreshSetup = measuringFreshSetup || freshSetup
+            if measuringFreshSetup && !repairExistingInstall {
+                if startsNewFreshSetup {
+                    dependencies.recordMilestone(.newFreshSetup)
+                }
+                dependencies.recordMilestone(.installStarted)
+            }
             await registerLoginItemAtInstallStart()
             if ProviderConfig.readLocalOnly() {
                 try? await ProviderConfig.clearLocalOnlyFlagViaControlSocketOrLocal()
@@ -410,11 +483,16 @@ final class LaunchProviderController: ObservableObject {
                     ?? ProviderLogDiagnostics.timeoutMessage(logHint: ProviderLogDiagnostics.logHint())
                 throw launchdMonitorUnavailableError(message: message)
             }
+            if measuringFreshSetup {
+                dependencies.recordMilestone(.modelLoaded)
+            }
             let model = dependencies.loadedModel() ?? dependencies.readConfigModel() ?? "installed"
             stage = .testingModel(model: model)
             switch await dependencies.testLoadedModel() {
             case .passed:
-                break
+                if measuringFreshSetup {
+                    dependencies.recordMilestone(.selfTestPassed)
+                }
             case .providerOutdated:
                 // An older provider cannot take a local test request; it goes
                 // live as before step 6 and Malibu offers the update.
@@ -583,7 +661,6 @@ final class LaunchProviderController: ObservableObject {
     private func beginInstallProgressWatch() {
         installStartedAt = Date()
         installProgress = .starting
-        startingModelDownloadBytes = nil
         installProgressTask?.cancel()
         installProgressTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -595,13 +672,6 @@ final class LaunchProviderController: ObservableObject {
                 let next = await CLIInstallRunner.ActivityMonitor.snapshot(logLines: logLines)
                 guard !Task.isCancelled else { return }
                 self.installProgress = next
-                // Read the size from the log in every stage: with serve-first
-                // the model downloads while the progress shows the benchmark.
-                if let total = next.downloadTotalBytes
-                    ?? CLIInstallRunner.ActivityMonitor.parseDownloadBytes(from: logLines)?.total,
-                   total > 0 {
-                    self.startingModelDownloadBytes = total
-                }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }

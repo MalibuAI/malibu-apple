@@ -31,7 +31,7 @@ final class EarnLiveActivityTests: XCTestCase {
 
         activity.observe(requestsInFlight: 0, requestsTotal: 10, outputTokensAllTime: 1_000, model: "inkling-2-mini", now: now)
         let idle = EarnLivePresentation.strip(snapshot, activity: activity, now: now)
-        XCTAssertEqual(idle.headline, "Idle · waiting for buyers")
+        XCTAssertEqual(idle.headline, "Ready · waiting for buyers")
         XCTAssertEqual(idle.detail, "No requests since Malibu opened.")
 
         activity.observe(requestsInFlight: 1, requestsTotal: 10, outputTokensAllTime: 1_000, model: "inkling-2-mini", now: now)

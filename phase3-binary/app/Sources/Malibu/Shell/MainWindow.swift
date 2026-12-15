@@ -104,10 +104,25 @@ final class MalibuNavigation: ObservableObject {
     @Published var settingsTab: SettingsTab = .general
 
     private let persistSelection: ((MalibuSection) -> Void)?
+    /// Where the window opens when no section was saved, or a saved one is
+    /// no longer known.
+    private let defaultSection: MalibuSection
 
-    init(persistedValue: String? = nil, persistSelection: ((MalibuSection) -> Void)? = nil) {
+    init(
+        persistedValue: String? = nil,
+        defaultSection: MalibuSection = .chat,
+        persistSelection: ((MalibuSection) -> Void)? = nil
+    ) {
         self.persistSelection = persistSelection
+        self.defaultSection = defaultSection
+        selection = defaultSection
         if let persistedValue { showPersistedValue(persistedValue) }
+    }
+
+    /// A Mac that earns opens on Earn the first time; one set up for local AI
+    /// only opens on Chat (#2801). A saved section always wins (#2593).
+    static func launchSection(isProviderInstall: Bool, isLocalOnly: Bool) -> MalibuSection {
+        isProviderInstall && !isLocalOnly ? .earn : .chat
     }
 
     func show(_ section: MalibuSection) { selection = section }
@@ -143,7 +158,7 @@ final class MalibuNavigation: ObservableObject {
         if value == "agents" { automationsTab = .agents }
         if value == "tasks" { automationsTab = .tasks }
         if value == "swarms" { automationsTab = .swarms }
-        selection = MalibuSection.migrated(value) ?? .chat
+        selection = MalibuSection.migrated(value) ?? defaultSection
     }
 }
 
@@ -284,6 +299,7 @@ struct MainShellView: View {
     @State private var showingUpdatesNews = false
     @State private var paletteAction: (() -> Void)?
     @State private var switchRow: MalibuModelRow?
+    @State private var windowVisible = true
 
     init(
         agent: MalibuAgent,
@@ -320,9 +336,13 @@ struct MainShellView: View {
             minHeight: DashboardWindow.minimumContentSize.height,
             maxHeight: .infinity
         )
+        // #2801: every loop below runs only while the window is visible.
+        .background(WindowVisibilityReader { windowVisible = $0 })
+        .environment(\.malibuWindowVisible, windowVisible)
         // One refresh for every screen: the model projection follows each new
         // provider status observation.
-        .task(id: "\(agent.snapshot.localProviderID ?? "unknown"):\(agent.snapshot.statusObservationID ?? "unknown")") {
+        .task(id: "\(windowVisible):\(agent.snapshot.localProviderID ?? "unknown"):\(agent.snapshot.statusObservationID ?? "unknown")") {
+            guard windowVisible else { return }
             if agent.snapshot.localProviderID != nil {
                 await agent.refreshPayoutRegistration()
             }
@@ -333,10 +353,17 @@ struct MainShellView: View {
             )
             await modelStore.startBackgroundCheckIfEligible(thermalState: agent.snapshot.thermalState)
         }
-        // #2535: follow requests about once a second while this window is open.
-        .task { await agent.runLiveActivityPolling() }
+        // #2535: follow requests about once a second on Earn and Usage, and
+        // slower elsewhere for the sidebar's live line (#2801).
+        .task(id: liveActivityInterval) {
+            guard let seconds = liveActivityInterval else { return }
+            await agent.runLiveActivityPolling(intervalNanoseconds: seconds * 1_000_000_000)
+        }
         // #2536: buyer usage for the sidebar meter and the Usage screen.
-        .task { await usageStore.runRefreshLoop() }
+        .task(id: windowVisible) {
+            guard windowVisible else { return }
+            await usageStore.runRefreshLoop()
+        }
         // #2672: refresh Updates & News badge in background (skipped during XCTest).
         .task {
             guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
@@ -388,6 +415,10 @@ struct MainShellView: View {
         }
     }
 
+    private var liveActivityInterval: UInt64? {
+        ShellPolling.liveActivityInterval(windowVisible: windowVisible, section: navigation.selection)
+    }
+
     private var paletteItems: [CommandPalette.Item] {
         CommandPalette.items(
             navigation: navigation,
@@ -409,7 +440,10 @@ struct MainShellView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Malibu")
                         .font(.system(size: 14, weight: .semibold))
-                    StatusPillView(pill: AgentSnapshotPresenter.statusPill(agent.snapshot))
+                    StatusPillView(pill: AgentSnapshotPresenter.liveStatus(
+                        agent.snapshot,
+                        localOnly: ProviderConfig.readLocalOnly()
+                    ))
                 }
                 Spacer(minLength: 0)
                 Button {

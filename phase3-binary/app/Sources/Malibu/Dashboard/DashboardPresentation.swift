@@ -41,8 +41,38 @@ extension AgentSnapshotPresenter {
         let hardwareBlocker: String?
     }
 
+    /// Shown everywhere before Malibu has read the provider's status once
+    /// (#2801), so startup never looks like a stopped or idle Mac.
+    static let checkingLabel = "Checking…"
+
+    /// True until Malibu first sets a provider state. Uses the snapshot's
+    /// explicit flag; any reported lifecycle state also ends the wait, even
+    /// if no read has set `state` yet.
+    static func isAwaitingFirstStatus(_ s: AgentSnapshot) -> Bool {
+        s.awaitingFirstStatus && s.state == .idle && s.lifecycleState == nil
+    }
+
+    /// The one live status for every surface (#2801): menu bar, popover,
+    /// sidebar, Earn header and onboarding all show this label. Local-only
+    /// Macs serve no buyers, so they get local wording, and "ready" only once
+    /// the model has loaded.
+    static func liveStatus(_ s: AgentSnapshot, localOnly: Bool) -> StatusPill {
+        guard localOnly, !isAwaitingFirstStatus(s) else { return statusPill(s) }
+        switch s.state {
+        case .serving:
+            return isStartingOrLoadingModel(s)
+                ? StatusPill(label: "Loading model…", tone: .neutral)
+                : StatusPill(label: "Local AI ready", tone: .positive)
+        case .starting, .reconnecting:
+            return StatusPill(label: "Starting…", tone: .neutral)
+        default:
+            return statusPill(s)
+        }
+    }
+
     static func statusPill(_ s: AgentSnapshot) -> StatusPill {
         let status = consolidatedStatus(s)
+        if isAwaitingFirstStatus(s) { return StatusPill(label: checkingLabel, tone: .neutral) }
         switch s.state {
         case .paused: return StatusPill(label: "Paused", tone: .neutral)
         case .idle: return StatusPill(label: "Not running", tone: .neutral)

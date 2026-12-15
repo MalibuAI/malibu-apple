@@ -38,6 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dashboardWindow: NSWindow?
     private let navigation = MalibuNavigation(
         persistedValue: UserDefaults.standard.string(forKey: MalibuNavigation.lastSectionDefaultsKey),
+        defaultSection: MalibuNavigation.launchSection(
+            isProviderInstall: ProviderConfig.readProviderID() != nil,
+            isLocalOnly: ProviderConfig.readLocalOnly()
+        ),
         persistSelection: { UserDefaults.standard.set($0.rawValue, forKey: MalibuNavigation.lastSectionDefaultsKey) }
     )
     private let preferences = AppPreferences.shared
@@ -271,10 +275,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // identity. Keep that mutation behind the explicit repair action.
             presentOnboarding(repairExistingInstall: true)
         case .repairExistingInstall:
+            agent.noteProviderNotStarted()
             presentOnboarding(repairExistingInstall: true)
         case .showOnboarding:
+            agent.noteProviderNotStarted()
             presentOnboarding(replacementConfirmed: replacementConfirmed)
         case .showLaunchdConflict:
+            agent.noteProviderNotStarted()
             presentLaunchdConflict()
         case .quit:
             NSApp.terminate(nil)

@@ -25,7 +25,14 @@ struct AgentSnapshot: Equatable {
             try container.encode(rawValue)
         }
     }
-    var state: State
+    var state: State {
+        // Any state a status read or lifecycle step sets ends the wait.
+        didSet { awaitingFirstStatus = false }
+    }
+    /// True only for the empty snapshot until something sets `state`
+    /// (#2801). Explicit, so a read that reports a stopped provider is never
+    /// mistaken for "not read yet".
+    var awaitingFirstStatus = false
     var currentModelID: String?
     var currentModelIDFromStatus: Bool = false
     var currentModelLoaded: Bool?
@@ -605,7 +612,13 @@ struct AgentSnapshot: Equatable {
         rewardInputs.hasGranularTrustCriteria = providerEarnings.hasGranularTrustCriteria
     }
 
-    static let empty = AgentSnapshot(
+    static let empty: AgentSnapshot = {
+        var snapshot = emptyBase
+        snapshot.awaitingFirstStatus = true
+        return snapshot
+    }()
+
+    private static let emptyBase = AgentSnapshot(
         state: .idle,
         currentModelID: nil,
         earningsUsdcToday: nil,
@@ -1406,6 +1419,14 @@ enum AgentSnapshotPresenter {
     }
 
     static func publicStatus(_ s: AgentSnapshot) -> PublicStatus {
+        // #2801: before the first status read nothing below is known yet.
+        if isAwaitingFirstStatus(s), !s.providerSoftwareRepairInProgress, s.diagnosticFindings.isEmpty {
+            return PublicStatus(
+                title: checkingLabel,
+                detail: "Malibu is reading this Mac's provider status.",
+                safeNextAction: "Keep Malibu open for a moment."
+            )
+        }
         // A still-serving (or paused) CLI must keep earnings/traffic/USDC and
         // the ready/paused truth. HOME-ACL repair is a software update, not a
         // stop — including while auto-repair is running.
@@ -1696,7 +1717,9 @@ enum AgentSnapshotPresenter {
 
     static func short(_ s: AgentSnapshot, at now: Date = Date()) -> String {
         switch s.state {
-        case .idle: return s.lifecycleState == "uninstalled" ? "Uninstalled" : "Stopped"
+        case .idle:
+            if isAwaitingFirstStatus(s) { return "Checking" }
+            return s.lifecycleState == "uninstalled" ? "Uninstalled" : "Stopped"
         case .starting: return "Starting"
         case .serving:
             guard isNetworkReady(s, at: now) else { return "Connected" }
@@ -1743,7 +1766,9 @@ enum AgentSnapshotPresenter {
             return publicStatus(s).title
         }
         switch s.state {
-        case .idle:         return authoritativeLifecycleLabel(s) ?? "Provider stopped"
+        case .idle:
+            if isAwaitingFirstStatus(s) { return checkingLabel }
+            return authoritativeLifecycleLabel(s) ?? "Provider stopped"
         case .starting:     return authoritativeLifecycleLabel(s) ?? "Starting provider…"
         case .serving:
             if isNetworkReady(s) {

@@ -12,11 +12,7 @@ struct MenuBarGlance: View {
     private var snapshot: AgentSnapshot { agent.snapshot }
     private var isLocalOnly: Bool { ProviderConfig.readLocalOnly() }
     private var pill: AgentSnapshotPresenter.StatusPill {
-        guard isLocalOnly else { return AgentSnapshotPresenter.statusPill(snapshot) }
-        return AgentSnapshotPresenter.StatusPill(
-            label: MenuBarPresentation.localOnlyStatus(snapshot),
-            tone: snapshot.state == .serving ? .positive : .neutral
-        )
+        AgentSnapshotPresenter.liveStatus(snapshot, localOnly: isLocalOnly)
     }
 
     var body: some View {
@@ -37,6 +33,14 @@ struct MenuBarGlance: View {
                     GridRow {
                         Text("Now").foregroundStyle(.secondary)
                         Text(EarnLivePresentation.strip(snapshot, activity: agent.liveActivity).headline)
+                    }
+                    if let today = MenuBarPresentation.earnedToday(snapshot) {
+                        GridRow {
+                            Text("Today").foregroundStyle(.secondary)
+                            Text(today)
+                                .monospacedDigit()
+                                .accessibilityIdentifier("malibu.menubar.today")
+                        }
                     }
                 }
                 if let engine = snapshot.engineRuntime {

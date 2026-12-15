@@ -106,7 +106,7 @@ final class MenuBarController {
         activeModelItem.isEnabled = false
         menu.addItem(activeModelItem)
 
-        let statusItem = NSMenuItem(title: "Idle", action: nil, keyEquivalent: "")
+        let statusItem = NSMenuItem(title: AgentSnapshotPresenter.checkingLabel, action: nil, keyEquivalent: "")
         statusItem.identifier = .statusRow
         statusItem.isEnabled = false
         menu.addItem(statusItem)
@@ -230,7 +230,6 @@ final class MenuBarController {
 
     private func updateMenu(_ menu: NSMenu, snapshot: AgentSnapshot) {
         let rewardVerdict = AgentSnapshotPresenter.rewardVerdict(snapshot)
-        let status = AgentSnapshotPresenter.consolidatedStatus(snapshot)
         let badge = AgentSnapshotPresenter.unclaimedBadge(
             snapshot,
             verdict: rewardVerdict,
@@ -238,11 +237,10 @@ final class MenuBarController {
         )
         let isLocalOnly = ProviderConfig.readLocalOnly()
         let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
-        let localOnlyStatus = MenuBarPresentation.localOnlyStatus(snapshot)
         menu.item(withIdentifier: .activeModelRow)?.title = isLocalOnly
             ? "Model: \(activeModelName) · Local only"
             : "Model: \(activeModelName)"
-        menu.item(withIdentifier: .statusRow)?.title = isLocalOnly ? localOnlyStatus : status.label
+        menu.item(withIdentifier: .statusRow)?.title = MenuBarPresentation.statusLine(snapshot, localOnly: isLocalOnly)
         menu.item(withIdentifier: .earningsRow)?.title = AgentSnapshotPresenter.earningsLine(snapshot, verdict: rewardVerdict)
         menu.item(withIdentifier: .earningsRow)?.isHidden = isLocalOnly
         menu.item(withIdentifier: .pauseAction)?.isHidden = isLocalOnly
@@ -296,11 +294,9 @@ final class MenuBarController {
         let isLocalOnly = ProviderConfig.readLocalOnly()
         let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
         let rewardVerdict = AgentSnapshotPresenter.rewardVerdict(snapshot)
-        let status = AgentSnapshotPresenter.consolidatedStatus(snapshot)
-        let localOnlyStatus = MenuBarPresentation.localOnlyStatus(snapshot)
         var lines = [
             "Model: \(activeModelName)",
-            isLocalOnly ? localOnlyStatus : status.label,
+            MenuBarPresentation.statusLine(snapshot, localOnly: isLocalOnly),
         ]
         if !isLocalOnly {
             lines.append(AgentSnapshotPresenter.earningsLine(snapshot, verdict: rewardVerdict))

@@ -10,6 +10,7 @@ struct ChatScreen: View {
     @ObservedObject private var projects = ProjectFolderStore.shared
     @ObservedObject private var preferences = AppPreferences.shared
     @State private var draft = ""
+    @Environment(\.malibuWindowVisible) private var windowVisible
     @State private var showingHistory = false
     @State private var showingSettings = false
     @State private var pendingDelete: ChatSummary?
@@ -33,8 +34,10 @@ struct ChatScreen: View {
             composer
         }
         .accessibilityIdentifier("malibu.chat.screen")
-        .task(id: providerIdentity) {
+        // #2801: no polling while the window is hidden.
+        .task(id: ChatPollKey(identity: providerIdentity, windowVisible: windowVisible)) {
             store.providerChanged(to: providerIdentity)
+            guard windowVisible else { return }
             await store.refreshNetworkModels()
             while !Task.isCancelled {
                 await store.refresh(port: ProviderConfig.readDirectInferencePort())
@@ -797,6 +800,11 @@ private struct ChatStreamingTrait: ViewModifier {
 
 /// Serving/idle/paused transitions do not change local model identity. In
 /// particular, beginning inference must never cancel its own conversation.
+private struct ChatPollKey: Equatable {
+    let identity: ChatProviderIdentity
+    let windowVisible: Bool
+}
+
 struct ChatProviderIdentity: Equatable {
     let model: String?
     let loaded: Bool

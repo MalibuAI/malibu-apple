@@ -173,6 +173,14 @@ final class MalibuAgent: ObservableObject {
 
     // MARK: - Lifecycle
 
+    /// Startup chose not to start the provider (setup, repair or a launchd
+    /// conflict), so status will not arrive: stop showing "Checking…" and
+    /// show the provider as not running (#2801).
+    func noteProviderNotStarted() {
+        guard snapshot.awaitingFirstStatus else { return }
+        snapshot.state = .idle
+    }
+
     func start() async {
         guard !isShuttingDown else { return }
 

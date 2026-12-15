@@ -9,13 +9,25 @@ enum MenuBarPresentation {
         return ""
     }
 
-    /// A local-only Mac serves no buyers, so buyer status does not describe it.
-    static func localOnlyStatus(_ snapshot: AgentSnapshot) -> String {
-        switch snapshot.state {
-        case .serving: return "Local AI ready"
-        case .starting, .reconnecting: return "Starting local AI…"
-        default: return AgentSnapshotPresenter.consolidatedStatus(snapshot).label
-        }
+    /// The status row and tooltip line: the shared live status label (#2801),
+    /// plus the specific problem when one needs attention.
+    static func statusLine(_ snapshot: AgentSnapshot, localOnly: Bool) -> String {
+        let pill = AgentSnapshotPresenter.liveStatus(snapshot, localOnly: localOnly)
+        guard !localOnly else { return pill.label }
+        let status = AgentSnapshotPresenter.consolidatedStatus(snapshot)
+        guard status.phase == .needsAttention,
+              snapshot.state != .paused,
+              !AgentSnapshotPresenter.isAwaitingFirstStatus(snapshot),
+              status.label != pill.label else { return pill.label }
+        return "\(pill.label) · \(status.label)"
+    }
+
+    /// Today's credited USDC for the popover, or nil while it is unreported,
+    /// so the popover never shows an invented zero.
+    static func earnedToday(_ snapshot: AgentSnapshot) -> String? {
+        guard AgentSnapshotPresenter.canShowLastKnownUSDC(snapshot),
+              let today = snapshot.earningsUsdcToday else { return nil }
+        return AgentSnapshotPresenter.formatUSDC(today)
     }
 
     /// Variable length sized to the re-cut glyph, so AppKit never shrinks it.

@@ -15,7 +15,7 @@ final class BatteryHoldStatusTests: XCTestCase {
     }
 
     func testBatteryHoldIsTheStatusOnEverySurface() {
-        for state: AgentSnapshot.State in [.reconnecting, .serving, .error] {
+        for state: AgentSnapshot.State in [.reconnecting, .serving] {
             let snapshot = batteryHeldSnapshot(state: state)
             XCTAssertEqual(AgentSnapshotPresenter.statusPill(snapshot).label, "Paused on battery", "\(state)")
             XCTAssertEqual(AgentSnapshotPresenter.liveStatus(snapshot, localOnly: false).label, "Paused on battery")
@@ -28,6 +28,12 @@ final class BatteryHoldStatusTests: XCTestCase {
     func testOperatorPauseStillWinsOverBatteryHold() {
         let snapshot = batteryHeldSnapshot(state: .paused)
         XCTAssertEqual(AgentSnapshotPresenter.statusPill(snapshot).label, "Paused")
+        XCTAssertNotEqual(AgentSnapshotPresenter.publicStatus(snapshot).title, "Paused on battery")
+    }
+
+    func testAnErrorOutranksBatteryHold() {
+        let snapshot = batteryHeldSnapshot(state: .error)
+        XCTAssertEqual(AgentSnapshotPresenter.statusPill(snapshot).label, "Needs attention")
         XCTAssertNotEqual(AgentSnapshotPresenter.publicStatus(snapshot).title, "Paused on battery")
     }
 

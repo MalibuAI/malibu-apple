@@ -5558,8 +5558,15 @@ struct ServeCommand: AsyncParsableCommand {
                 await idlePrewarmer?.cancelForOperatorPause()
                 // Release only once a cancelled warmup has let go of the weights.
                 await idlePrewarmer?.waitForOperatorPauseCancellation()
-                // A resume during the wait already cleared the pause.
-                if await providerStatus.operatorPauseFence {
+                // A resume during the wait already cleared the pause. Ask the
+                // client: a battery hold (#2801) keeps the fence after a resume.
+                let stillPaused: Bool
+                if let coordinatorClient {
+                    stillPaused = await coordinatorClient.isOperatorPaused()
+                } else {
+                    stillPaused = await providerStatus.operatorPauseFence
+                }
+                if stillPaused {
                     await operatorPauseRelease?.operatorPaused()
                 }
             }

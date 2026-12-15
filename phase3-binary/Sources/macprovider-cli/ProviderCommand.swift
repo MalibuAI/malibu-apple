@@ -268,7 +268,9 @@ struct ProviderVerifier {
         // `status: unavailable`; that is not-serving (exit 3), not a local fault.
         var localPaused = false
         if case let .success(status) = status {
-            localPaused = local.state != .pass && Self.loadedAndOperatorPaused(status)
+            localPaused = local.state != .pass
+                && (Self.loadedAndOperatorPaused(status)
+                    || (status["model_loaded"] as? Bool == true && Self.batteryHeld(status)))
         }
         let outcome: ProviderVerifyReport.Outcome
         if local.state != .pass && !localPaused {
@@ -366,6 +368,9 @@ struct ProviderVerifier {
             if Self.loadedAndOperatorPaused(status) {
                 return .init(layer: .local, state: .fail, reason: Self.operatorPausedReason)
             }
+            if Self.batteryHeld(status) {
+                return .init(layer: .local, state: .fail, reason: Self.batteryHoldReason)
+            }
             return .init(layer: .local, state: .fail, reason: "\(model) loaded but status is \(state)")
         }
         guard case let .success(models) = await fetchJSONObject("http://127.0.0.1:\(port)/v1/models"),
@@ -391,6 +396,12 @@ struct ProviderVerifier {
     }
 
     static let operatorPausedReason = "paused by operator (resume it from Malibu or its control socket)"
+    static let batteryHoldReason = "held on battery (plug this Mac into power to serve)"
+
+    /// #2801 step 4: the serve holds buyer work while the Mac is on battery.
+    private static func batteryHeld(_ status: [String: Any]) -> Bool {
+        status["battery_hold"] as? Bool == true
+    }
 
     private static func operatorPaused(_ status: [String: Any]) -> Bool {
         (status["lifecycle"] as? [String: Any])?["state"] as? String == ProviderLifecycleState.pausedByOperator.rawValue
@@ -411,6 +422,9 @@ struct ProviderVerifier {
         // or not, and only the operator can clear it.
         if networkState != "buyer_serving", operatorPaused(status) {
             return (.init(layer: .network, state: .fail, reason: operatorPausedReason), false)
+        }
+        if networkState != "buyer_serving", batteryHeld(status) {
+            return (.init(layer: .network, state: .fail, reason: batteryHoldReason), false)
         }
         guard coordinator["connected"] as? Bool == true else {
             return (.init(layer: .network, state: .fail, reason: "not connected to the coordinator"), false)

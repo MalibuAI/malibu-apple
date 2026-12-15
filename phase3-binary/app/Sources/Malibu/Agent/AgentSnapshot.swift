@@ -1433,13 +1433,6 @@ enum AgentSnapshotPresenter {
                 safeNextAction: "Keep Malibu open for a moment."
             )
         }
-        if s.batteryHold, s.state != .paused, s.state != .idle, !s.providerSoftwareRepairInProgress {
-            return PublicStatus(
-                title: batteryHoldTitle,
-                detail: batteryHoldDetail,
-                safeNextAction: "Plug this Mac into power."
-            )
-        }
         // A still-serving (or paused) CLI must keep earnings/traffic/USDC and
         // the ready/paused truth. HOME-ACL repair is a software update, not a
         // stop — including while auto-repair is running.
@@ -1487,6 +1480,15 @@ enum AgentSnapshotPresenter {
                     safeNextAction: "Choose Resume when ready."
                 ),
                 s
+            )
+        }
+        // #2801 step 4: below diagnostics, repairs, errors and the operator's
+        // pause; above the missing routing the hold itself causes.
+        if s.batteryHold, s.state != .idle, s.state != .error {
+            return PublicStatus(
+                title: batteryHoldTitle,
+                detail: batteryHoldDetail,
+                safeNextAction: "Plug this Mac into power."
             )
         }
         if isNetworkReady(s, at: Date()) {

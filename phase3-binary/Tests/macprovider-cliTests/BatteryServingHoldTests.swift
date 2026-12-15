@@ -40,16 +40,40 @@ final class BatteryServingHoldTests: XCTestCase {
         XCTAssertEqual(fixture.calls.values, [])
     }
 
-    func testRejectedHoldIsRetriedOnTheNextBatteryRead() async {
-        let fixture = Fixture(reads: [.battery, .battery], holdResults: [.rejected("drain_timeout"), .accepted])
+    func testRejectedHoldBacksOffBeforeRetrying() async {
+        let fixture = Fixture(
+            reads: Array(repeating: .battery, count: 2 + BatteryServingHold.retryBackoffTicks),
+            holdResults: [.rejected("drain_timeout"), .accepted]
+        )
         await fixture.monitor.start()
         await fixture.monitor.stop()
         var held = await fixture.monitor.isHeldForTest()
         XCTAssertFalse(held)
+        for _ in 0..<BatteryServingHold.retryBackoffTicks {
+            await fixture.monitor.tickForTest()
+        }
+        XCTAssertEqual(fixture.calls.values, ["hold"], "no retry during the backoff")
         await fixture.monitor.tickForTest()
         held = await fixture.monitor.isHeldForTest()
         XCTAssertTrue(held)
         XCTAssertEqual(fixture.calls.values, ["hold", "hold"])
+    }
+
+    func testAPowerSourceThatStopsReportingEndsTheHold() async {
+        let fixture = Fixture(reads: [.battery, .unknown, .unknown, .battery, .unknown, .unknown, .unknown])
+        await fixture.monitor.start()
+        await fixture.monitor.stop()
+        await fixture.monitor.tickForTest() // unknown 1
+        await fixture.monitor.tickForTest() // unknown 2
+        await fixture.monitor.tickForTest() // battery resets the count
+        var held = await fixture.monitor.isHeldForTest()
+        XCTAssertTrue(held)
+        for _ in 0..<BatteryServingHold.unknownReadsToRelease {
+            await fixture.monitor.tickForTest()
+        }
+        held = await fixture.monitor.isHeldForTest()
+        XCTAssertFalse(held)
+        XCTAssertEqual(fixture.calls.values, ["hold", "release"])
     }
 
     func testPauseOnBatteryDefaultsOnAndReadsYamlAndEnvironment() throws {

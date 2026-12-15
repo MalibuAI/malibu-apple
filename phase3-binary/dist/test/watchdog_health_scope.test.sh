@@ -324,6 +324,27 @@ for creative_state in holding_customers downloading generating warm restoring; d
   fi
 done
 
+# #2801: a battery hold fences routing on purpose; only a literal true vetoes.
+: > "$TMP/logs/watchdog.log"
+: > "$TMP/launchctl.log"
+WATCHDOG_TEST_STATUS_BODY='{"status":"unavailable","battery_hold":true,"lifecycle":{"operator_paused":false,"state":"serving_buyers"}}'
+export WATCHDOG_TEST_STATUS_BODY
+run_watchdog
+grep -F 'failed local /v1/health after arming, but /v1/status does not recommend watchdog restart' "$TMP/logs/watchdog.log" >/dev/null
+if grep -F 'kickstart -k' "$TMP/launchctl.log" >/dev/null; then
+  echo "a battery hold must not trigger watchdog kickstart" >&2
+  exit 1
+fi
+for battery_json in 'false' '"true"' 'null'; do
+  rm -f "$TMP/home/.local/share/macprovider-watchdog/state/last_kick"
+  : > "$TMP/launchctl.log"
+  WATCHDOG_TEST_STATUS_BODY="{\"status\":\"unavailable\",\"battery_hold\":$battery_json,\"lifecycle\":{\"operator_paused\":false,\"state\":\"serving_buyers\"}}"
+  export WATCHDOG_TEST_STATUS_BODY
+  run_watchdog
+  grep -F 'kickstart -k' "$TMP/launchctl.log" >/dev/null
+done
+rm -f "$TMP/home/.local/share/macprovider-watchdog/state/last_kick"
+
 # A failed restoration and malformed/unknown creative state cannot mask a
 # genuinely unavailable process. Clear cooldown between expected restarts.
 for creative_json in '{"state":"recovery_required"}' '{"state":"idle"}' '{"state":"unknown"}' 'null' '"bad"'; do

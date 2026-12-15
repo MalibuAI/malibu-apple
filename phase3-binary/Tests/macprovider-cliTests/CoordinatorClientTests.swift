@@ -655,7 +655,8 @@ final class CoordinatorClientTests: XCTestCase {
         )
         let client = try await makeClient(
             status: status, recorder: recorder,
-            lifecycleStateStore: fixture.store, lifecycleOperationID: fixture.operationID
+            lifecycleStateStore: fixture.store, lifecycleOperationID: fixture.operationID,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: fixture.root)
         )
 
         let held = await client.holdForBattery()
@@ -695,7 +696,12 @@ final class CoordinatorClientTests: XCTestCase {
             modelID: "model-a", modelLoaded: true,
             capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
         )
-        let client = try await makeClient(status: status, recorder: CoordinatorFrameRecorder())
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: CoordinatorFrameRecorder(),
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
 
         // Battery first, then the operator pauses; power back keeps the pause.
         _ = await client.holdForBattery()
@@ -13306,6 +13312,47 @@ final class CoordinatorClientTests: XCTestCase {
     // pause / terminal exit) releases the assertion so a paused provider may
     // sleep, and re-declaring it (resume) re-arms keep-awake. This pins the
     // audit fix for the operator-pause over-hold.
+    func testBatteryHoldReleasesKeepAwakeAfterDrainAndReArmsOnPower() async throws {
+        let status = ProviderStatus(
+            modelID: "model-a",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let runtime = try await ModelRuntime(modelID: nil)
+        var config = AppConfig.defaults(configPath: "/tmp/macprovider-test.yaml")
+        config.coordinatorURL = "wss://127.0.0.1:8444/ws/provider"
+        config.providerID = "mp-0123456789abcdef0123456789abcdef"
+        config.model = "model-a"
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+
+        let spy = SpySleepAssertionFactory()
+        let client = try XCTUnwrap(CoordinatorClient(
+            config: config,
+            modelRuntime: runtime,
+            providerStatus: status,
+            attestationGenerator: StaticAttestationGenerator(token: nil),
+            sleepAssertionFactory: { spy.make() },
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        ))
+        await client.setSleepAssertionDesiredForTest(true)
+
+        let result = await client.holdForBattery()
+        XCTAssertEqual(result, .accepted)
+        var held = await client.sleepAssertionIsHeldForTest()
+        XCTAssertFalse(held, "a drained battery hold lets the Mac sleep")
+
+        // An operator pause and resume under the hold keep the Mac free to sleep.
+        _ = await client.pauseByOperator()
+        _ = await client.resumeByOperator()
+        held = await client.sleepAssertionIsHeldForTest()
+        XCTAssertFalse(held, "an operator resume under a battery hold must not re-arm keep-awake")
+
+        await client.releaseBatteryHold()
+        held = await client.sleepAssertionIsHeldForTest()
+        XCTAssertTrue(held, "power return re-arms keep-awake")
+    }
+
     func testSleepAssertionFollowsServingIntent() async throws {
         let status = ProviderStatus(
             modelID: "model-a",

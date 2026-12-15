@@ -337,6 +337,25 @@ final class ProviderVerifyTests: XCTestCase {
         XCTAssertFalse(text.contains("status is unavailable"), text)
     }
 
+    /// #2801 step 4: a serve held on battery names the hold in both layers
+    /// and is not-serving (exit 3), not a local fault.
+    func testBatteryHeldServeSaysItIsHeldOnBattery() async throws {
+        let stub = HTTPStub(routes: [
+            localModelsURL: (503, Data(#"{"error":{"code":"provider_paused"}}"#.utf8)),
+            localStatusURL: (200, statusBody(status: "unavailable", networkState: "not_buyer_serving", batteryHold: true)),
+            feedURL: (200, feedBody(generatedAt: "2026-09-23T10:04:48Z")),
+        ])
+
+        let report = await verifier(stub, timeout: 0).run()
+
+        XCTAssertEqual(report.outcome, .networkNotServing)
+        XCTAssertEqual(report.exitCode, 3)
+        let local = try XCTUnwrap(report.layers.first { $0.layer == .local })
+        XCTAssertEqual(local.reason, "held on battery (plug this Mac into power to serve)")
+        let network = try XCTUnwrap(report.layers.first { $0.layer == .network })
+        XCTAssertEqual(network.reason, "held on battery (plug this Mac into power to serve)")
+    }
+
     /// A serve that is not loaded is still local-not-ready even if a stale
     /// lifecycle record says paused: only a loaded, paused serve is exempt.
     func testUnloadedServeIsLocalNotReadyEvenWhenLifecycleSaysPaused() async throws {
@@ -572,7 +591,8 @@ final class ProviderVerifyTests: XCTestCase {
         contextSource: String? = nil,
         coordinatorOrigin: String? = "wss://coordinator.example",
         lifecycleState: String? = nil,
-        releasedForPause: Bool? = nil
+        releasedForPause: Bool? = nil,
+        batteryHold: Bool? = nil
     ) -> Data {
         var body: [String: Any] = [
             "provider_id": "mp-studio",
@@ -593,6 +613,7 @@ final class ProviderVerifyTests: XCTestCase {
         ]
         body["buyer_serving_hold"] = hold ?? NSNull()
         if let releasedForPause { body["model_released_for_operator_pause"] = releasedForPause }
+        if let batteryHold { body["battery_hold"] = batteryHold }
         if let lifecycleState {
             body["lifecycle"] = ["record_state": "valid", "state": lifecycleState]
         }

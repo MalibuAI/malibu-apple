@@ -5,8 +5,13 @@ import Foundation
 /// Reads the power source on a fixed tick. After `batteryReadsToHold`
 /// consecutive battery reads it asks the coordinator client to hold serving
 /// (drain, fence, allow sleep); the first external read releases the hold.
-/// An unknown read (a desktop Mac, or a failed read) changes nothing. The
-/// hold lives only in memory: a restart starts unheld and reads again.
+/// An unknown read (a desktop Mac, or a failed read) changes nothing, but
+/// `unknownReadsToRelease` of them in a row end a hold, so a power source
+/// that stops reporting cannot hold serving forever. A refused hold (a
+/// drain timeout, a pause or update in progress) waits `retryBackoffTicks`
+/// ticks before the next try, so a long buyer stream is not drained and
+/// reopened every tick. The hold lives only in memory: a restart starts
+/// unheld and reads again.
 actor BatteryServingHold {
     struct Target: Sendable {
         let hold: @Sendable () async -> ProviderControlCommandResult
@@ -15,6 +20,8 @@ actor BatteryServingHold {
 
     static let defaultTickSeconds: Double = 10
     static let defaultBatteryReadsToHold = 2
+    static let unknownReadsToRelease = 3
+    static let retryBackoffTicks = 5
 
     private let powerSource: any PowerSourceReporting
     private let target: Target
@@ -22,6 +29,8 @@ actor BatteryServingHold {
     private let batteryReadsToHold: Int
     private let log: @Sendable ([String: Any]) -> Void
     private var consecutiveBatteryReads = 0
+    private var consecutiveUnknownReads = 0
+    private var backoffTicksRemaining = 0
     private var held = false
     private var task: Task<Void, Never>?
 
@@ -63,27 +72,42 @@ actor BatteryServingHold {
     func tickForTest() async { await tick(bootRead: false) }
 
     private func tick(bootRead: Bool) async {
-        switch powerSource.currentPowerSourceState() {
+        let state = powerSource.currentPowerSourceState()
+        if state != .unknown { consecutiveUnknownReads = 0 }
+        switch state {
         case .battery:
             consecutiveBatteryReads += 1
             // At boot there is no session to protect from a short unplug.
             guard !held, bootRead || consecutiveBatteryReads >= batteryReadsToHold else { return }
+            if backoffTicksRemaining > 0 {
+                backoffTicksRemaining -= 1
+                return
+            }
             let result = await target.hold()
             if result.accepted {
                 held = true
                 log(["event": "battery_hold", "state": "held"])
             } else {
-                // Retried on the next battery read.
+                backoffTicksRemaining = Self.retryBackoffTicks
                 log(["event": "battery_hold", "state": "hold_deferred", "reason": result.reason ?? "unknown"])
             }
         case .external:
             consecutiveBatteryReads = 0
-            guard held else { return }
-            held = false
-            await target.release()
-            log(["event": "battery_hold", "state": "released"])
+            backoffTicksRemaining = 0
+            await releaseIfHeld(reason: "external_power")
         case .unknown:
-            return
+            consecutiveUnknownReads += 1
+            if consecutiveUnknownReads >= Self.unknownReadsToRelease {
+                consecutiveBatteryReads = 0
+                await releaseIfHeld(reason: "power_source_unknown")
+            }
         }
+    }
+
+    private func releaseIfHeld(reason: String) async {
+        guard held else { return }
+        held = false
+        await target.release()
+        log(["event": "battery_hold", "state": "released", "reason": reason])
     }
 }

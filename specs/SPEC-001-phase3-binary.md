@@ -3,19 +3,29 @@
 **Version:** 1.9.70 (2026-12-15, a provider serves buyers only on external power)
 
 **Change log v1.9.70 (2026-12-15, Related: #2801):** §SPEC-001-R011: a
-provider with a coordinator session holds buyer serving while the Mac runs on
+serve that joins the network (has a coordinator client; the hold can start
+before the session opens) holds buyer serving while the Mac runs on
 battery (`pause_on_battery`, default true; env
 `MACPROVIDER_PAUSE_ON_BATTERY`). The power source is read every 10 s; two
 consecutive battery reads (one at boot) drain in-flight buyer work as an
 operator pause does, set the same pause fence, publish `unavailable` with
 reason `on_battery` and drop the keep-awake assertion. The first external
 power read clears the hold and re-registers, as an operator resume does. An
-unknown power source changes nothing. The hold is held in memory only: it is
+unknown power source changes nothing, but three unknown reads in a row end a
+hold. A refused hold (drain timeout, operator pause still draining, update in
+flight or pending commit) is retried after five ticks. No update starts while
+held; the recommendation is kept for the next pass. The hold is held in memory only: it is
 never written to the lifecycle state, so a restart starts unheld and reads the
 power source again. It never lifts an operator pause, and an operator resume
-does not lift it. Local requests are still admitted. `/v1/status` gains
-`battery_hold`; the watchdog does not treat a held provider as unhealthy. No
-coordinator wire field, trust tier or attestation label changes.
+does not lift it. Local requests are admitted while held, but not during the
+drain (R011 item 4). New wire reasons: `on_battery_draining`, `on_battery`,
+`on_battery_drain_timeout` and `power_restored`. A session accepted while held
+skips the serving-proof boundary until power returns, like a paused one; the
+lifecycle record is not changed by a hold. `/v1/status` gains `battery_hold`;
+the watchdog (standalone and installer copies) does not treat a held provider
+as unhealthy, `provider verify` names the hold, and Malibu's post-update check
+accepts a held provider. No coordinator wire field, trust tier or attestation
+label changes.
 
 **Change log v1.9.69 (2026-12-10, Related: #2772):** FR-16: idle prewarm
 also skips while the operator pause fence is set (`operator_paused`) and under
@@ -2161,6 +2171,11 @@ model path), `coordinator_url`, `log_format` (`json` or `text`),
 | `idle_prewarm.max_tokens` | `--idle-prewarm-max-tokens` | 1 | 1…8 |
 | `idle_prewarm.prompt` | `--idle-prewarm-prompt` | `"warm"` | 1…64 bytes |
 | `idle_prewarm.run_on_battery` | `--idle-prewarm-on-battery` | **off** | bool |
+| `pause_on_battery` (top level; env `MACPROVIDER_PAUSE_ON_BATTERY`) | none | **on** | bool |
+
+`pause_on_battery` (#2801) holds buyer serving while the Mac is on battery
+(see the v1.9.70 change log). While held, the pause fence also skips idle
+prewarm, so `idle_prewarm.run_on_battery` has no effect then.
 
 The YAML config keys (`idle_threshold_seconds`, `tick_seconds`, `run_on_battery`)
 differ in spelling from their CLI flags (`--idle-prewarm-idle-threshold-s`,
@@ -2262,7 +2277,10 @@ URL requested. Each poll evaluates three layers:
    is not `buyer_serving` and `/v1/status` `lifecycle.state` is
    `paused_by_operator`, the reason is `paused by operator (resume it from
    Malibu or its control socket)`, whether or not the coordinator is
-   connected, with the same not-serving outcome.
+   connected, with the same not-serving outcome. When `/v1/status`
+   `battery_hold` is true (#2801), both the local and network layers report
+   `held on battery (plug this Mac into power to serve)`, with the same
+   not-serving outcome.
 3. **Public feed** reads `GET /v1/stats/routability` (SPEC-017) on the
    coordinator the running provider reports in `/v1/status` `coordinator_origin`
    (`wss`/`https` map to `https`; `ws`/`http` only for a loopback host), never on

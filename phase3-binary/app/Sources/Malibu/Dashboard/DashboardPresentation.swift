@@ -78,10 +78,10 @@ extension AgentSnapshotPresenter {
         case .idle: return StatusPill(label: "Not running", tone: .neutral)
         default: break
         }
+        if s.state == .error { return StatusPill(label: "Needs attention", tone: .attention) }
         // The provider said it holds serving on battery: that, not the
         // missing buyer routing it causes, is the status.
         if s.batteryHold { return StatusPill(label: batteryHoldTitle, tone: .neutral) }
-        if s.state == .error { return StatusPill(label: "Needs attention", tone: .attention) }
         switch status.phase {
         case .live:
             return StatusPill(label: "Serving", tone: .positive)

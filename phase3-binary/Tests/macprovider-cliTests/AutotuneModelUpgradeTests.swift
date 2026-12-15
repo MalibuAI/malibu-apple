@@ -1303,6 +1303,41 @@ extension AutotuneModelUpgradeTests {
         XCTAssertEqual(AutotuneModelUpgrade.readAttempt(from: url), record)
     }
 
+    // SPEC-023-R030: a serve-first install's owed sweep waits a day, and an
+    // upgrade run that misses a planned row keeps it owed.
+    func testServeFirstSweepIsDueADayAfterTheStartingBenchmark() {
+        let benchmarked = Date(timeIntervalSince1970: 1_800_000_000)
+        var state = LastRecommendationState(
+            generatedAt: benchmarked,
+            rateCardVersion: "r", demandRankVersion: "d",
+            candidateCatalogVersion: "c", candidateCatalogSHA256: "s",
+            benchmarkID: "b", benchmarkGeneratedAt: benchmarked,
+            binaryVersion: "v", hardwareIdentityHash: "h",
+            recommendedModel: "m"
+        )
+        XCTAssertFalse(AutotuneModelUpgrade.serveFirstSweepDue(state: state, now: benchmarked.addingTimeInterval(3 * 86_400)))
+        state.partialSweep = true
+        XCTAssertFalse(AutotuneModelUpgrade.serveFirstSweepDue(state: state, now: benchmarked.addingTimeInterval(86_399)))
+        XCTAssertTrue(AutotuneModelUpgrade.serveFirstSweepDue(state: state, now: benchmarked.addingTimeInterval(86_400)))
+        XCTAssertFalse(AutotuneModelUpgrade.serveFirstSweepDue(state: nil, now: benchmarked))
+
+        XCTAssertTrue(AutotuneModelUpgrade.sweepStillOwed(priorState: state, measuredEveryPlannedRow: false))
+        XCTAssertFalse(AutotuneModelUpgrade.sweepStillOwed(priorState: state, measuredEveryPlannedRow: true))
+        state.partialSweep = false
+        XCTAssertFalse(AutotuneModelUpgrade.sweepStillOwed(priorState: state, measuredEveryPlannedRow: false))
+    }
+
+    func testUnattendedTriggerIsSuppressedOnBattery() {
+        XCTAssertEqual(AutotuneModelUpgrade.unattendedTriggerSuppression(
+            donorMode: false, poolModelID: nil, autotuneCandidate: false,
+            noJoin: false, isolateLifecycle: false, operatorPaused: false, onBattery: true
+        ), "on_battery")
+        XCTAssertNil(AutotuneModelUpgrade.unattendedTriggerSuppression(
+            donorMode: false, poolModelID: nil, autotuneCandidate: false,
+            noJoin: false, isolateLifecycle: false, operatorPaused: false, onBattery: false
+        ))
+    }
+
     func testUnattendedTriggerIsSuppressedForPinnedPausedNoJoinAndCandidateServes() {
         func suppression(
             donor: Bool = false, pinned: Bool = false, pool: String? = nil, candidate: Bool = false, noJoin: Bool = false,

@@ -1320,6 +1320,10 @@ Environment overrides:
                                  first paid-yield sweep can skip larger
                                  catalog rows. Ignored when
                                  MACPROVIDER_CANDIDATE_MODELS is set.
+  MACPROVIDER_SERVE_FIRST=0      on the fresh path, run the full paid-yield
+                                 sweep before service start instead of
+                                 serving the first admitted model and letting
+                                 the provider sweep later (SPEC-023-R030)
 USAGE
 }
 
@@ -11899,6 +11903,15 @@ run_autotune_recommend_apply() {
     fi
   fi
   append_fresh_autotune_operator_bounds
+  # SPEC-023-R030: on the fresh path, serve the first admitted paid model and
+  # leave the full sweep to the provider's unattended upgrade.
+  autotune_serve_first_args=()
+  if [ -z "$upgrade_candidate_model_id" ] \
+    && [ -z "${MACPROVIDER_CANDIDATE_MODELS:-}" ] \
+    && [ "${MACPROVIDER_SERVE_FIRST:-1}" != "0" ] \
+    && staged_cli_supports_serve_first; then
+    autotune_serve_first_args=(--serve-first)
+  fi
   # A fresh Mac's very first benchmark can run cold or under thermal throttling
   # and transiently under-report sustained TPS, sinking an otherwise-eligible
   # paid model (#1269). Concluding "no paid model" from a single such sample
@@ -11918,13 +11931,18 @@ run_autotune_recommend_apply() {
   recommend_attempt=1
   while : ; do
     if [ "$recommend_attempt" -eq 1 ]; then
-      log "Running paid-yield recommendation before service start."
+      if [ "${#autotune_serve_first_args[@]}" -gt 0 ]; then
+        log "Benchmarking a starting model before service start; the provider runs the full paid-yield sweep later, on power and idle."
+      else
+        log "Running paid-yield recommendation before service start."
+      fi
       log "macprovider-cli prints per-model progress. Interrupt and re-run to resume cached probes. Bound the sweep with MACPROVIDER_CANDIDATE_MODELS or MACPROVIDER_MAX_MODEL_SIZE."
     else
       log "Re-running paid-yield recommendation (attempt $recommend_attempt of $recommend_max_attempts)."
     fi
     if ! run_macprovider_cli_with_amfi_retry autotune --recommend --apply \
       ${autotune_candidate_args[@]+"${autotune_candidate_args[@]}"} \
+      ${autotune_serve_first_args[@]+"${autotune_serve_first_args[@]}"} \
       --port "${AUTOTUNE_BENCHMARK_PORT:-19080}" --config "$CONFIG_PATH" --no-submit-hardware-evidence; then
       die 6 "autotune recommendation failed before service start"
     fi
@@ -12023,6 +12041,15 @@ own_macprovider_cli_holds_live_port() {
 # A staged release older than SPEC-023-R029 has no `autotune --upgrade`; an
 # installer pinned to such a release keeps the incumbent-only re-tune. The help
 # text is captured first so a pipe cannot fail the probe under pipefail.
+staged_cli_supports_serve_first() {
+  local help_text
+  help_text="$(run_macprovider_cli_with_amfi_retry autotune --help 2>/dev/null)" || return 1
+  case "$help_text" in
+    *--serve-first*) return 0 ;;
+  esac
+  return 1
+}
+
 staged_cli_supports_model_upgrade() {
   local help_text
   help_text="$(run_macprovider_cli_with_amfi_retry autotune --help 2>/dev/null)" || return 1

@@ -5569,6 +5569,93 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(prober.probedModels, [artifactPath])
     }
 
+    // SPEC-023-R030: serve-first plans only rows that pass every paid gate
+    // that needs no benchmark, smallest memory need first.
+    func testServeFirstOrderKeepsPaidRowsSmallestFirst() throws {
+        let key = "qwen3-coder-30b-a3b-instruct"
+        var request = try makeRequest(modelKey: key)
+        let row = try XCTUnwrap(request.candidateCatalog.rows[key])
+        var small = row
+        small.minRAMGB = max(1, row.minRAMGB - 4)
+        request.candidateCatalog.rows["a-small"] = small
+        request.demandRank.rows["a-small"] = request.demandRank.rows[key]
+        request.rateCard.rows["a-small"] = try XCTUnwrap(request.rateCard.rowForRecommendation(modelKey: key)?.row)
+        var unpriced = row
+        unpriced.minRAMGB = 1
+        request.candidateCatalog.rows["b-unpriced"] = unpriced
+        request.demandRank.rows["b-unpriced"] = request.demandRank.rows[key]
+
+        let order = AutotuneRecommendationBenchmarker.serveFirstOrder(
+            ["a-small", "b-unpriced", key].sorted(),
+            request: request
+        )
+        XCTAssertEqual(order, ["a-small", key])
+    }
+
+    // SPEC-023-R030: serve-first stops at the first admitted row and reports
+    // that the sweep is still owed.
+    func testServeFirstStopsAtTheFirstAdmittedRow() async throws {
+        let key = "qwen3-coder-30b-a3b-instruct"
+        var request = try makeRequest(modelKey: key)
+        request.benchmarks = [:]
+        let row = try XCTUnwrap(request.candidateCatalog.rows[key])
+        let revision = try XCTUnwrap(row.modelRevision)
+        let hub = try tempDir()
+        let snapshot = hub
+            .appendingPathComponent("models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-4bit", isDirectory: true)
+            .appendingPathComponent("snapshots", isDirectory: true)
+            .appendingPathComponent(revision, isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("weights".utf8).write(to: snapshot.appendingPathComponent("weights.bin"))
+        let sha = try ModelArtifactVerifier.canonicalArtifactHash(directory: snapshot)
+        request.candidateCatalog.rows[key]?.modelSHA256 = sha
+        // A smaller copy of the same signed row is planned first.
+        var small = try XCTUnwrap(request.candidateCatalog.rows[key])
+        small.minRAMGB = max(1, row.minRAMGB - 4)
+        request.candidateCatalog.rows["a-small"] = small
+        request.demandRank.rows["a-small"] = request.demandRank.rows[key]
+        request.rateCard.rows["a-small"] = try XCTUnwrap(request.rateCard.rowForRecommendation(modelKey: key)?.row)
+        let artifactPath = try durableArtifactPath(hubRoot: hub, modelID: row.modelID, revision: revision, sha256: sha)
+        let prober = RecordingStage1Prober(results: [
+            artifactPath: .feasible(medianTPS: 500, p95TTFTMS: 100)
+        ])
+        let benchmarker = AutotuneRecommendationBenchmarker(
+            artifactResolver: CachedModelArtifactResolver(hubRoot: hub),
+            runnerFactory: { try CandidateProviderRunner(providerBinaryPath: "/bin/true") },
+            prober: prober,
+            safetySampler: StaticProbeSafetySampler()
+        )
+
+        let outcomes = try await benchmarker.benchmarks(
+            request: request,
+            targetContext: 4_000,
+            gateTTFTMS: 3_000,
+            replicates: 1,
+            port: 18080,
+            serveFirst: true
+        )
+
+        XCTAssertNotNil(outcomes.benchmarks["a-small"])
+        XCTAssertNil(outcomes.benchmarks[key], "serve-first must not probe past the first admitted row")
+        XCTAssertTrue(outcomes.stoppedEarly)
+        XCTAssertEqual(prober.probedModels, [artifactPath])
+    }
+
+    func testPartialSweepIsStoredOnlyWhenOwedAndReadBack() throws {
+        var result = AutotuneRecommendEngine().recommend(try makeRequest())
+        let complete = result.storedStateJSON()
+        XCTAssertFalse(complete.contains("partial_sweep"))
+        let completeState = try JSONDecoder().decode(LastRecommendationState.self, from: Data(complete.utf8))
+        XCTAssertFalse(completeState.partialSweep)
+
+        result.partialSweep = true
+        let owed = try JSONDecoder().decode(
+            LastRecommendationState.self,
+            from: Data(result.storedStateJSON().utf8)
+        )
+        XCTAssertTrue(owed.partialSweep)
+    }
+
     // #2530 item 1.3: one warm sample must not decide the hard bench gate.
     func testMissesBenchGateFlagsOnlyValidFeasibleGateMisses() throws {
         let request = try makeRequest()

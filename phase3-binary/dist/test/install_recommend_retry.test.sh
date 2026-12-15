@@ -16,6 +16,7 @@ python3 - "$INSTALL_SH" > "$TMP/fn.sh" <<'PY'
 import sys
 names = {
     "run_autotune_recommend_apply",
+    "staged_cli_supports_serve_first",
     "append_fresh_autotune_operator_bounds",
     "validate_autotune_model_size_flag",
     "validate_autotune_candidate_model_id",

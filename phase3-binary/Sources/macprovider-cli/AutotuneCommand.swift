@@ -113,6 +113,9 @@ struct AutotuneCommand: AsyncParsableCommand {
     @Flag(help: "With --recommend and --apply (or --prefetch --prefetch-receipt), re-tune a stale recommendation over every signed row that fits this Mac and switch only to a strictly better admitted model.")
     var upgrade = false
 
+    @Flag(help: "With --recommend --apply, serve first: benchmark paid-eligible rows smallest first and stop at the first admitted one; the provider's unattended upgrade runs the full sweep later (SPEC-023-R030).")
+    var serveFirst = false
+
     @Flag(help: "With --upgrade, run as the provider's unattended check: wait for this provider's stagger offset after a catalog release, and retry the same catalog and binary at most once a day.")
     var unattended = false
 
@@ -188,6 +191,16 @@ struct AutotuneCommand: AsyncParsableCommand {
                minSize > maxSize {
                 throw ValidationError("--min-model-size must be <= --max-model-size")
             }
+            if serveFirst {
+                guard apply else { throw ValidationError("--serve-first requires --apply") }
+                guard !upgrade, !donorMode, !checkOnly, !installedOnly, !prefetch,
+                      !freshnessCheck, prefetchReceipt == nil, candidateModels == nil
+                else {
+                    throw ValidationError("--serve-first cannot be combined with --upgrade, --donor-mode, --check-only, --installed-only, --prefetch, --prefetch-receipt, --freshness-check or --candidate-models")
+                }
+            }
+        } else if serveFirst {
+            throw ValidationError("--serve-first requires --recommend")
         } else {
             _ = try candidatePlan()
         }
@@ -1328,7 +1341,8 @@ struct AutotuneCommand: AsyncParsableCommand {
                 candidateModelIDs: candidateModelFilter,
                 prefetchedArtifacts: prefetchedArtifacts,
                 requiredModelKeys: requiredModelKeys,
-                onCandidateDropped: upgradeDroppedCleanup
+                onCandidateDropped: upgradeDroppedCleanup,
+                serveFirst: serveFirst
             )
         } catch AutotuneContextCalibrationError.deadlineExceeded {
             FileHandle.standardError.write(
@@ -1350,6 +1364,7 @@ struct AutotuneCommand: AsyncParsableCommand {
             result = Self.disclosingInstalledOnlyEstimate(result)
         }
         result.probeDiagnostics = outcomes.diagnostics
+        result.partialSweep = outcomes.stoppedEarly
         if !calibrationActive, !upgradeDecides {
             try RecommendationStateStore.write(result, benchmarks: request.benchmarks)
         }
@@ -1446,15 +1461,16 @@ struct AutotuneCommand: AsyncParsableCommand {
                 incumbentKey: upgradeIncumbentKey,
                 cachedBenchmarks: AutotuneProbeCacheStore().loadIdentityMatched(request: request)
             )
+            let measuredEveryPlannedRow = AutotuneModelUpgrade.measuredEveryPlannedRow(
+                plannedModelIDs: plannedModelIDs,
+                catalog: catalog.value,
+                benchmarks: request.benchmarks,
+                diagnostics: outcomes.diagnostics
+            )
             upgradeKeepToRecord = AutotuneModelUpgrade.recordsKeep(
                 decision,
                 wroteRow: selectedForConfig != nil,
-                measuredEveryPlannedRow: AutotuneModelUpgrade.measuredEveryPlannedRow(
-                    plannedModelIDs: plannedModelIDs,
-                    catalog: catalog.value,
-                    benchmarks: request.benchmarks,
-                    diagnostics: outcomes.diagnostics
-                )
+                measuredEveryPlannedRow: measuredEveryPlannedRow
             )
             applyingDonorFallback = false
             switch decision {
@@ -1473,6 +1489,12 @@ struct AutotuneCommand: AsyncParsableCommand {
                 result,
                 servedKey: selectedForConfig?.catalogKey ?? upgradeIncumbentKey,
                 benchmarks: request.benchmarks
+            )
+            // SPEC-023-R030: the sweep a serve-first install owes stays owed
+            // until an upgrade run measures every planned row.
+            result.partialSweep = AutotuneModelUpgrade.sweepStillOwed(
+                priorState: try? RecommendationStateStore.read(),
+                measuredEveryPlannedRow: measuredEveryPlannedRow
             )
         }
         // A switch clears `draft_model`: the incumbent's drafter does not
@@ -2210,8 +2232,16 @@ struct AutotuneCommand: AsyncParsableCommand {
         let status = await RecommendationFreshnessChecker(providerID: resolvedConfig?.providerID).status()
         switch status {
         case .fresh:
-            print("model_upgrade: recommendation_fresh")
-            return
+            // SPEC-023-R030: a serve-first install's full sweep is owed even
+            // while its one-row recommendation reads as fresh.
+            guard AutotuneModelUpgrade.serveFirstSweepDue(
+                state: try? RecommendationStateStore.read(),
+                now: Date()
+            ) else {
+                print("model_upgrade: recommendation_fresh")
+                return
+            }
+            print("model_upgrade: serve_first_sweep_due")
         case .trustBlocked:
             if let failure = Self.recommendationFreshnessFailure(for: status) {
                 FileHandle.standardError.write(Data(failure.diagnostic.utf8))

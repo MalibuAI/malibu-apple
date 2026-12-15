@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.61
+version: v0.22.62
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,20 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.62 (2026-12-15, Related: #2801)** — §9.5 `SPEC-023-R030`
+  serve first. `autotune --recommend --apply --serve-first` plans only rows
+  that pass the pre-benchmark §5 gates, smallest `min_ram_gb` first, and
+  stops at the first row that is paid-eligible with its benchmark and clears
+  the R029 step 5 bench gate; a cached admitted probe counts. The stored
+  recommendation then carries `partial_sweep: true`. The fresh installer path
+  passes the flag when the staged CLI supports it, unless
+  `MACPROVIDER_CANDIDATE_MODELS` is set or `MACPROVIDER_SERVE_FIRST=0`. The
+  owed sweep is the R029 upgrade: a `partial_sweep` recommendation that is
+  otherwise fresh is treated as due 24 hours after its benchmark, and the
+  flag clears only when an upgrade run measures every planned row. The
+  unattended trigger is suppressed on battery power (reason `on_battery`).
+  Hardware evidence, `--freshness-check` and the §9 freshness rules are
+  unchanged.
 - **v0.22.61 (2026-12-05)** — One-release intake. §16.3: a new key MAY be
   listed and promoted to `recommendable` in the same release; the "listed in
   a prior release" promotion condition is removed. A `listed` row cannot
@@ -3788,6 +3802,38 @@ use it.
      anything is downloaded or stopped.
    The installer and a manual `malibu-cli update` do not pass `--unattended`
    and are not staggered.
+
+### 9.5 Serve first (v0.22.62)
+
+**SPEC-023-R030 — Serve first.**
+A fresh install MUST NOT wait for the full paid-yield sweep before it serves.
+
+1. **Plan.** `autotune --recommend --apply --serve-first` plans only rows
+   that pass the pre-benchmark §5 gates (the R029 step 1 predicate), ordered
+   by `min_ram_gb` ascending, ties by catalog key. It cannot be combined with
+   `--upgrade`, `--donor-mode`, `--check-only`, `--installed-only`,
+   `--prefetch`, `--prefetch-receipt`, `--freshness-check` or
+   `--candidate-models`; `--max-model-size` still bounds it.
+2. **Stop.** The run stops after the first row whose benchmark (fresh, or a
+   cached probe admitted under §9) is paid-eligible under §5 and clears the
+   R029 step 5 bench gate. When no planned row qualifies, every planned row
+   is probed, as without the flag. The selection, apply, state and hardware
+   evidence steps are unchanged.
+3. **Owed sweep.** A run that stopped before probing every planned row
+   stores `partial_sweep: true` in `last-recommendation.json`; the field is
+   omitted otherwise. The §9 freshness rules and `--freshness-check` ignore
+   it. `autotune --recommend --upgrade` treats a fresh `partial_sweep`
+   recommendation as stale once 24 hours have passed since its benchmark
+   (`benchmark_generated_at`, else `generated_at`); before that it exits as
+   fresh. An upgrade run clears the flag only when it measured every planned
+   row; otherwise it stores the flag again.
+4. **Power.** The serve's unattended upgrade trigger MUST NOT start a check
+   while the Mac runs on battery (suppression reason `on_battery`), whatever
+   `pause_on_battery` says.
+5. **Installer.** On the fresh path the installer passes `--serve-first`
+   when the staged CLI's `autotune --help` lists it, unless
+   `MACPROVIDER_CANDIDATE_MODELS` is set, an upgrade re-tune is running, or
+   `MACPROVIDER_SERVE_FIRST=0`. Retries and the donor fallback are unchanged.
 
 ## 10. Goodhart mitigations
 

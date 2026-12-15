@@ -3545,6 +3545,9 @@ struct AutotuneRecommendResult: Equatable {
     var probeDiagnostics: [String: String] = [:]
     var contextCalibration: AutotuneContextCalibrationResult? = nil
     var concurrencyCalibration: AutotuneConcurrencyCalibrationResult? = nil
+    /// SPEC-023-R030: a serve-first run stopped at the first admitted
+    /// candidate, so the full sweep is still owed. Stored only when true.
+    var partialSweep: Bool = false
 }
 
 struct AutotuneRecommendEngine {
@@ -4349,6 +4352,7 @@ extension AutotuneRecommendResult {
         let concurrencyCalibrationField = concurrencyCalibration.map {
             ",\"concurrency_calibration\":\($0.jsonString)"
         } ?? ""
+        let partialSweepField = partialSweep ? ",\"partial_sweep\":true" : ""
         if let hardwareEvidence {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -4362,7 +4366,7 @@ extension AutotuneRecommendResult {
             evidenceJSON = "null"
         }
         return """
-        {"generated_at":\(ISO8601DateFormatter.autotuneInternet.string(from: generatedAt).jsonEscaped),"rate_card_version":\(rateCardVersion.jsonEscaped),"demand_rank_version":\(demandRankVersion.jsonEscaped),"candidate_catalog_version":\(candidateCatalogVersion.jsonEscaped),"candidate_catalog_sha256":\(candidateCatalogSHA256.jsonEscaped),"benchmark_id":\(benchmarkID?.jsonEscaped ?? "null"),"benchmark_generated_at":\(benchmarkGeneratedAt.map { ISO8601DateFormatter.autotuneInternet.string(from: $0).jsonEscaped } ?? "null"),"binary_version":\(hardware.binaryVersion.jsonEscaped),"hardware_identity_hash":\(hardware.hardwareIdentityHash.jsonEscaped),"recommended_model":\(recommendedModel?.jsonEscaped ?? "null"),"probe_diagnostics":{\(diagnosticsJSON)}\(contextCalibrationField)\(concurrencyCalibrationField),"hardware_evidence":\(evidenceJSON)}
+        {"generated_at":\(ISO8601DateFormatter.autotuneInternet.string(from: generatedAt).jsonEscaped),"rate_card_version":\(rateCardVersion.jsonEscaped),"demand_rank_version":\(demandRankVersion.jsonEscaped),"candidate_catalog_version":\(candidateCatalogVersion.jsonEscaped),"candidate_catalog_sha256":\(candidateCatalogSHA256.jsonEscaped),"benchmark_id":\(benchmarkID?.jsonEscaped ?? "null"),"benchmark_generated_at":\(benchmarkGeneratedAt.map { ISO8601DateFormatter.autotuneInternet.string(from: $0).jsonEscaped } ?? "null"),"binary_version":\(hardware.binaryVersion.jsonEscaped),"hardware_identity_hash":\(hardware.hardwareIdentityHash.jsonEscaped),"recommended_model":\(recommendedModel?.jsonEscaped ?? "null"),"probe_diagnostics":{\(diagnosticsJSON)}\(contextCalibrationField)\(concurrencyCalibrationField)\(partialSweepField),"hardware_evidence":\(evidenceJSON)}
         """
     }
 
@@ -4431,6 +4435,8 @@ struct LastRecommendationState: Decodable, Equatable {
     var contextCalibration: AutotuneContextCalibrationResult?
     var concurrencyCalibration: AutotuneConcurrencyCalibrationResult?
     var hardwareEvidence: AutotuneHardwareEvidenceSnapshot?
+    /// SPEC-023-R030: true when a serve-first run left the full sweep owed.
+    var partialSweep: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case generatedAt = "generated_at"
@@ -4447,6 +4453,7 @@ struct LastRecommendationState: Decodable, Equatable {
         case contextCalibration = "context_calibration"
         case concurrencyCalibration = "concurrency_calibration"
         case hardwareEvidence = "hardware_evidence"
+        case partialSweep = "partial_sweep"
     }
 
     init(
@@ -4508,6 +4515,7 @@ struct LastRecommendationState: Decodable, Equatable {
             forKey: .concurrencyCalibration
         )
         hardwareEvidence = try c.decodeIfPresent(AutotuneHardwareEvidenceSnapshot.self, forKey: .hardwareEvidence)
+        partialSweep = try c.decodeIfPresent(Bool.self, forKey: .partialSweep) ?? false
     }
 }
 
@@ -6458,6 +6466,8 @@ struct BenchmarkOutcomes: Equatable {
     /// ordering (see `benchmarks(request:...)` iteration) so persisted JSON is
     /// byte-stable across runs with identical inputs.
     var diagnostics: [String: String]
+    /// SPEC-023-R030: serve-first stopped before probing every planned row.
+    var stoppedEarly: Bool = false
 }
 
 struct PrefetchedModelArtifact: Codable, Equatable {
@@ -6724,7 +6734,8 @@ struct AutotuneRecommendationBenchmarker {
         candidateModelIDs: Set<String>? = nil,
         prefetchedArtifacts: [String: PrefetchedModelArtifact]? = nil,
         requiredModelKeys: Set<String>? = nil,
-        onCandidateDropped: ((String) -> Void)? = nil
+        onCandidateDropped: ((String) -> Void)? = nil,
+        serveFirst: Bool = false
     ) async throws -> BenchmarkOutcomes {
         // A receipt-bound run fails closed on a probe failure of a required
         // row: the incumbent of a model upgrade, or the single row of a
@@ -6751,9 +6762,13 @@ struct AutotuneRecommendationBenchmarker {
             }
             planned.append(modelKey)
         }
+        if serveFirst {
+            planned = Self.serveFirstOrder(planned, request: request)
+        }
+        var stoppedEarly = false
         let plannedCount = planned.count
         progress("paid-yield: starting \(plannedCount) eligible candidate(s); re-runs reuse cached probes")
-        for (index, modelKey) in planned.enumerated() {
+        candidateLoop: for (index, modelKey) in planned.enumerated() {
             // ARCH-M-1: Between candidates, honor SIGTERM/SIGINT so we don't
             // race into a fresh subprocess spawn after the App has torn the
             // group down. The cascading signal handler will already have sent
@@ -6776,6 +6791,11 @@ struct AutotuneRecommendationBenchmarker {
             ) {
                 results[modelKey] = cached
                 progress("paid-yield: \(step) reused cached probe for \(row.modelID)")
+                if serveFirst, Self.admitsServeFirst(modelKey: modelKey, benchmark: cached, request: request) {
+                    stoppedEarly = index + 1 < plannedCount
+                    progress("paid-yield: serving first with \(row.modelID); the full sweep runs later")
+                    break candidateLoop
+                }
                 continue
             }
             progress("paid-yield: \(step) downloading+benchmarking \(row.modelID) (min_ram \(row.minRAMGB)GB)")
@@ -6927,6 +6947,11 @@ struct AutotuneRecommendationBenchmarker {
                         diagnostics[modelKey] = "feasible but " + flags.joined(separator: ", ")
                     }
                     progress("paid-yield: \(step) done \(row.modelID) (tps=\(medianTPS.rounded6), ttft=\(recorded.ttftMS)ms)")
+                    if serveFirst, Self.admitsServeFirst(modelKey: modelKey, benchmark: recorded, request: request) {
+                        stoppedEarly = index + 1 < plannedCount
+                        progress("paid-yield: serving first with \(row.modelID); the full sweep runs later")
+                        break candidateLoop
+                    }
                 case .infeasible(let reason, let nErr):
                     let diagnostic = "\(reason) (n_err=\(nErr))"
                     if prefetchedArtifacts != nil, !dropsFailure(modelKey) {
@@ -6952,7 +6977,45 @@ struct AutotuneRecommendationBenchmarker {
                 throw error
             }
         }
-        return BenchmarkOutcomes(benchmarks: results, diagnostics: diagnostics)
+        return BenchmarkOutcomes(benchmarks: results, diagnostics: diagnostics, stoppedEarly: stoppedEarly)
+    }
+
+    /// SPEC-023-R030 serve-first order: only rows that pass every paid gate
+    /// that needs no benchmark, smallest memory need first (ties by key).
+    static func serveFirstOrder(_ keys: [String], request: AutotuneRecommendRequest) -> [String] {
+        let catalog = request.candidateCatalog
+        return keys.filter { key in
+            guard let row = catalog.rows[key], let demand = request.demandRank.rows[key] else { return false }
+            return AutotuneRecommendEngine.passesPreBenchmarkGates(
+                candidate: row,
+                demand: demand,
+                rateCardRow: request.rateCard.rowForRecommendation(modelKey: key)?.row,
+                hardware: request.hardware
+            )
+        }.sorted { lhs, rhs in
+            let l = catalog.rows[lhs]!.minRAMGB, r = catalog.rows[rhs]!.minRAMGB
+            return l == r ? lhs < rhs : l < r
+        }
+    }
+
+    /// A serve-first stop: the row is paid-eligible with this benchmark and
+    /// clears the hard bench gate an automatic switch also requires.
+    static func admitsServeFirst(
+        modelKey: String,
+        benchmark: CandidateBenchmark,
+        request: AutotuneRecommendRequest
+    ) -> Bool {
+        guard let row = request.candidateCatalog.rows[modelKey],
+              let demand = request.demandRank.rows[modelKey]
+        else { return false }
+        return AutotuneRecommendEngine().isEligible(
+            modelKey: modelKey,
+            candidate: row,
+            demand: demand,
+            rateCardRow: request.rateCard.rowForRecommendation(modelKey: modelKey)?.row,
+            benchmark: benchmark,
+            request: request
+        ) && AutotuneModelUpgrade.clearsHardBenchGate(benchmark, row: row)
     }
 
     private func reuseCachedProbe(

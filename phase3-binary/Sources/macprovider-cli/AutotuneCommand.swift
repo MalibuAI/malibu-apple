@@ -1366,8 +1366,11 @@ struct AutotuneCommand: AsyncParsableCommand {
         result.probeDiagnostics = outcomes.diagnostics
         // A run bounded by --candidate-models measures too little to settle
         // a sweep a serve-first install still owes.
-        result.partialSweep = outcomes.stoppedEarly
-            || (candidateModels != nil && (try? RecommendationStateStore.read())?.partialSweep == true)
+        result.partialSweep = AutotuneModelUpgrade.storedPartialSweep(
+            stoppedEarly: outcomes.stoppedEarly,
+            boundedByCandidateModels: candidateModels != nil,
+            priorPartialSweep: (try? RecommendationStateStore.read())?.partialSweep == true
+        )
         if !calibrationActive, !upgradeDecides {
             try RecommendationStateStore.write(result, benchmarks: request.benchmarks)
         }

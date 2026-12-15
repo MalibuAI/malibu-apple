@@ -5701,6 +5701,51 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertTrue(owed.partialSweep)
     }
 
+    func testOwedSweepCommitClearsPartialSweepOnSwitchAndKeep() async throws {
+        // The upgrade run is never serve-first and never bounded, so the state
+        // it stores carries no flag even when the prior one owed the sweep.
+        XCTAssertFalse(AutotuneModelUpgrade.storedPartialSweep(
+            stoppedEarly: false, boundedByCandidateModels: false, priorPartialSweep: true
+        ))
+        XCTAssertTrue(AutotuneModelUpgrade.storedPartialSweep(
+            stoppedEarly: true, boundedByCandidateModels: false, priorPartialSweep: false
+        ))
+        XCTAssertTrue(AutotuneModelUpgrade.storedPartialSweep(
+            stoppedEarly: false, boundedByCandidateModels: true, priorPartialSweep: true
+        ))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stateURL = dir.appendingPathComponent("last-recommendation.json")
+        let request = try makeRequest()
+        var owed = AutotuneRecommendEngine().recommend(request)
+        owed.partialSweep = true
+        try RecommendationStateStore.write(owed, benchmarks: request.benchmarks, to: stateURL)
+        XCTAssertTrue(try RecommendationStateStore.read(from: stateURL).partialSweep)
+
+        // Both a switch (config applied) and a keep (no config) write the state.
+        for applies in [true, false] {
+            try RecommendationStateStore.write(owed, benchmarks: request.benchmarks, to: stateURL)
+            var committed = owed
+            committed.partialSweep = AutotuneModelUpgrade.storedPartialSweep(
+                stoppedEarly: false, boundedByCandidateModels: false, priorPartialSweep: true
+            )
+            let applyConfig: (() throws -> Void)? = applies ? { } : nil
+            try await AutotuneCommand.commitModelUpgrade(
+                leaseHeld: { true },
+                applyConfig: applyConfig,
+                commitsDecision: true,
+                writeRecommendationState: {
+                    try RecommendationStateStore.write(committed, benchmarks: request.benchmarks, to: stateURL)
+                },
+                submitHardwareEvidence: {},
+                recordKeep: nil
+            )
+            XCTAssertFalse(try RecommendationStateStore.read(from: stateURL).partialSweep)
+        }
+    }
+
     // #2530 item 1.3: one warm sample must not decide the hard bench gate.
     func testMissesBenchGateFlagsOnlyValidFeasibleGateMisses() throws {
         let request = try makeRequest()

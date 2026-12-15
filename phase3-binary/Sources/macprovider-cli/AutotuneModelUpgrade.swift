@@ -211,6 +211,18 @@ enum AutotuneModelUpgrade {
     static let serveFirstSweepDelay: TimeInterval = 24 * 60 * 60
     static let serveFirstFutureSkew: TimeInterval = 60 * 60
 
+    /// SPEC-023-R030: the `partial_sweep` a committing run stores. Only a
+    /// serve-first stop sets it; a run bounded by --candidate-models keeps an
+    /// owed one. An R029 upgrade run (never serve-first, never bounded)
+    /// therefore always clears it, whether it switches or keeps.
+    static func storedPartialSweep(
+        stoppedEarly: Bool,
+        boundedByCandidateModels: Bool,
+        priorPartialSweep: Bool
+    ) -> Bool {
+        stoppedEarly || (boundedByCandidateModels && priorPartialSweep)
+    }
+
     /// SPEC-023-R030 §9.5 item 5: for this long after an upgrade switched
     /// models, a cap refusal is shown as verification pending (operator
     /// approval can take hours). Display only; admission is the

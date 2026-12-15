@@ -589,6 +589,11 @@ final class AgentSnapshotPresenterTests: XCTestCase {
         let parsed = try XCTUnwrap(AgentSnapshotPresenter.modelUpgradeSwitch(from: record))
         XCTAssertEqual(parsed.timeIntervalSince1970, switchedAt.timeIntervalSince1970, accuracy: 1)
         XCTAssertNil(AgentSnapshotPresenter.modelUpgradeSwitch(from: Data("{}".utf8)))
+        // The exact form the CLI writes (internet date-time, UTC, no fraction).
+        XCTAssertEqual(
+            AgentSnapshotPresenter.modelUpgradeSwitch(from: Data(#"{"switched_at":"2026-12-15T10:00:00Z"}"#.utf8))?.timeIntervalSince1970,
+            1_797_328_800
+        )
 
         var waiting = AgentSnapshot.empty
         waiting.state = .reconnecting

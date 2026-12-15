@@ -49,7 +49,7 @@ enum OnboardingCopy {
     static let selfTestOpenAnyway = "Open Malibu"
     static let installedOnBatteryTitle = "Installed · paused on battery"
     static func installedOnBatteryDetail(_ model: String) -> String {
-        "\(model) answered a test request on this Mac. Plug in to start serving customers."
+        "\(model) is installed on this Mac. It takes no customer work on battery; plug in and Malibu shows when it starts serving."
     }
 
     static func loginItemNotAdded(_ reason: String) -> String {

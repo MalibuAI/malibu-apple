@@ -45,11 +45,10 @@ extension AgentSnapshotPresenter {
     /// (#2801), so startup never looks like a stopped or idle Mac.
     static let checkingLabel = "Checking…"
 
-    /// True until the first provider status read. `.idle` is only the empty
-    /// snapshot: no status read ever sets it, and a read that finds no
-    /// provider reports `.error`.
+    /// True until Malibu first sets a provider state. Uses the snapshot's
+    /// explicit flag, never an inference from `.idle`.
     static func isAwaitingFirstStatus(_ s: AgentSnapshot) -> Bool {
-        s.state == .idle && s.lifecycleState == nil
+        s.awaitingFirstStatus && s.state == .idle
     }
 
     /// The one live status for every surface (#2801): menu bar, popover,

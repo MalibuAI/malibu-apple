@@ -25,8 +25,9 @@ enum MenuBarPresentation {
     /// Today's credited USDC for the popover, or nil while it is unreported,
     /// so the popover never shows an invented zero.
     static func earnedToday(_ snapshot: AgentSnapshot) -> String? {
-        let today = AgentSnapshotPresenter.earningsCard(snapshot).todayUSDC
-        return today == "—" ? nil : today
+        guard AgentSnapshotPresenter.canShowLastKnownUSDC(snapshot),
+              let today = snapshot.earningsUsdcToday else { return nil }
+        return AgentSnapshotPresenter.formatUSDC(today)
     }
 
     /// Variable length sized to the re-cut glyph, so AppKit never shrinks it.

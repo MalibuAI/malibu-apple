@@ -275,10 +275,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // identity. Keep that mutation behind the explicit repair action.
             presentOnboarding(repairExistingInstall: true)
         case .repairExistingInstall:
+            agent.noteProviderNotStarted()
             presentOnboarding(repairExistingInstall: true)
         case .showOnboarding:
+            agent.noteProviderNotStarted()
             presentOnboarding(replacementConfirmed: replacementConfirmed)
         case .showLaunchdConflict:
+            agent.noteProviderNotStarted()
             presentLaunchdConflict()
         case .quit:
             NSApp.terminate(nil)

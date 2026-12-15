@@ -40,8 +40,37 @@ final class ProviderFirstStatusTests: XCTestCase {
         }
     }
 
+    func testAStoppedProviderReportedByAReadNeverShowsChecking() {
+        var stopped = AgentSnapshot.empty
+        stopped.state = .idle
+        XCTAssertFalse(stopped.awaitingFirstStatus)
+        XCTAssertFalse(AgentSnapshotPresenter.isAwaitingFirstStatus(stopped))
+        XCTAssertEqual(AgentSnapshotPresenter.statusPill(stopped).label, "Not running")
+        XCTAssertEqual(AgentSnapshotPresenter.short(stopped), "Stopped")
+        XCTAssertEqual(AgentSnapshotPresenter.stateLine(stopped), "Provider stopped")
+        XCTAssertNotEqual(MenuBarPresentation.statusLine(stopped, localOnly: false), "Checking…")
+    }
+
+    func testAnyStateChangeEndsTheWait() {
+        var snapshot = AgentSnapshot.empty
+        snapshot.thermalState = .nominal
+        XCTAssertTrue(AgentSnapshotPresenter.isAwaitingFirstStatus(snapshot), "non-state fields keep waiting")
+        snapshot.state = .starting
+        XCTAssertFalse(snapshot.awaitingFirstStatus)
+        snapshot.state = .idle
+        XCTAssertFalse(AgentSnapshotPresenter.isAwaitingFirstStatus(snapshot))
+    }
+
+    func testStartupThatDoesNotStartTheProviderEndsChecking() {
+        let agent = MalibuAgent()
+        XCTAssertEqual(AgentSnapshotPresenter.statusPill(agent.snapshot).label, "Checking…")
+        agent.noteProviderNotStarted()
+        XCTAssertEqual(AgentSnapshotPresenter.statusPill(agent.snapshot).label, "Not running")
+    }
+
     func testAnUninstalledProviderStillReadsAsUninstalled() {
         var snapshot = AgentSnapshot.empty
+        snapshot.state = .idle
         snapshot.lifecycleState = "uninstalled"
         XCTAssertFalse(AgentSnapshotPresenter.isAwaitingFirstStatus(snapshot))
         XCTAssertEqual(AgentSnapshotPresenter.short(snapshot), "Uninstalled")
@@ -118,6 +147,22 @@ final class ProviderFirstStatusTests: XCTestCase {
 
     func testPopoverShowsTodayOnlyWhenEarningsAreReported() {
         XCTAssertNil(MenuBarPresentation.earnedToday(.empty))
+        let serving = servingSnapshot()
+        if AgentSnapshotPresenter.canShowLastKnownUSDC(serving) {
+            var reported = serving
+            reported.earningsUsdcToday = 0
+            XCTAssertEqual(MenuBarPresentation.earnedToday(reported), AgentSnapshotPresenter.formatUSDC(0))
+            reported.earningsUsdcToday = 0.42
+            XCTAssertEqual(MenuBarPresentation.earnedToday(reported), AgentSnapshotPresenter.formatUSDC(0.42))
+        }
+    }
+
+    func testLiveActivityPollingExitsWhenCancelled() async {
+        let agent = MalibuAgent()
+        let loop = Task { await agent.runLiveActivityPolling(intervalNanoseconds: 5_000_000, fetchHealth: { _ in nil }) }
+        loop.cancel()
+        await loop.value
+        XCTAssertTrue(loop.isCancelled)
     }
 
     // MARK: Step 3: poll only what is visible

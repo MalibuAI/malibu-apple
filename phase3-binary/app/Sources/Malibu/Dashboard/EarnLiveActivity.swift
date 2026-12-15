@@ -450,7 +450,6 @@ struct EarnLiveStrip: View {
                         }
                         .monospacedDigit()
                         .padding(.top, 4)
-                        .accessibilityIdentifier("malibu.earn.live.metrics")
                     }
                 }
                 .accessibilityElement(children: .combine)

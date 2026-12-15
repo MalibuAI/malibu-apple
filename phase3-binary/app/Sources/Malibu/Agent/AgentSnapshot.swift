@@ -25,7 +25,14 @@ struct AgentSnapshot: Equatable {
             try container.encode(rawValue)
         }
     }
-    var state: State
+    var state: State {
+        // Any state a status read or lifecycle step sets ends the wait.
+        didSet { awaitingFirstStatus = false }
+    }
+    /// True only for the empty snapshot until something sets `state`
+    /// (#2801). Explicit, so a read that reports a stopped provider is never
+    /// mistaken for "not read yet".
+    var awaitingFirstStatus = false
     var currentModelID: String?
     var currentModelIDFromStatus: Bool = false
     var currentModelLoaded: Bool?
@@ -605,7 +612,13 @@ struct AgentSnapshot: Equatable {
         rewardInputs.hasGranularTrustCriteria = providerEarnings.hasGranularTrustCriteria
     }
 
-    static let empty = AgentSnapshot(
+    static let empty: AgentSnapshot = {
+        var snapshot = emptyBase
+        snapshot.awaitingFirstStatus = true
+        return snapshot
+    }()
+
+    private static let emptyBase = AgentSnapshot(
         state: .idle,
         currentModelID: nil,
         earningsUsdcToday: nil,

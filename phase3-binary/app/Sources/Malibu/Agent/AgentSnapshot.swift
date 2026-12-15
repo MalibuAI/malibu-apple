@@ -99,6 +99,10 @@ struct AgentSnapshot: Equatable {
     var lifecycleTransitionAt: Date?
     var lifecycleState: String?
     var lifecycleReason: String?
+    /// When the CLI's last model upgrade switched models with its evidence
+    /// accepted or queued (`model-upgrade-switch.json`), read while a cap
+    /// refusal is shown. Display only: it never changes admission.
+    var modelUpgradeSwitchedAt: Date? = nil
     var lifecycleAuthority: String?
     var lifecycleWriter: String?
     var lifecycleOperationID: String?
@@ -383,6 +387,7 @@ struct AgentSnapshot: Equatable {
         lifecycleTransitionAt = nil
         lifecycleState = nil
         lifecycleReason = nil
+        modelUpgradeSwitchedAt = nil
         lifecycleAuthority = nil
         lifecycleWriter = nil
         lifecycleOperationID = nil
@@ -1703,7 +1708,31 @@ enum AgentSnapshotPresenter {
 
     private static func isPendingHardwareVerification(_ s: AgentSnapshot) -> Bool {
         guard s.isLocalStatusObservationCurrent() else { return false }
-        return s.lifecycleReason == "autotune_evidence_required"
+        return s.lifecycleReason == "autotune_evidence_required" || isAwaitingUpgradeVerification(s)
+    }
+
+    /// How long after an upgrade switched models a cap refusal reads as the
+    /// network still verifying the new model, not as a failure. Twin of the
+    /// CLI's `AutotuneModelUpgrade.upgradeVerificationWindow`.
+    static let upgradeVerificationWindow: TimeInterval = 24 * 60 * 60
+
+    /// SPEC-023-R030 §9.5 item 5: after an upgrade to a larger model the
+    /// coordinator refuses the hello (`autotune_model_cap_exceeded`) until
+    /// the new evidence is verified. Within the window that is a wait;
+    /// offering "apply a smaller model" would undo the upgrade. Only the
+    /// upgrade's own switch record counts, so retries cannot extend it.
+    static func isAwaitingUpgradeVerification(_ s: AgentSnapshot, now: Date = Date()) -> Bool {
+        guard s.lifecycleReason == "autotune_model_cap_exceeded",
+              let switchedAt = s.modelUpgradeSwitchedAt else { return false }
+        let age = now.timeIntervalSince(switchedAt)
+        return age >= -60 && age <= upgradeVerificationWindow
+    }
+
+    /// Reads the CLI's `model-upgrade-switch.json`.
+    static func modelUpgradeSwitch(from data: Data) -> Date? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let stamp = object["switched_at"] as? String else { return nil }
+        return ISO8601DateFormatter().date(from: stamp)
     }
 
     private static func isHardwareEvidenceRejected(_ s: AgentSnapshot) -> Bool {

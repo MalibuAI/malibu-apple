@@ -113,6 +113,9 @@ struct AutotuneCommand: AsyncParsableCommand {
     @Flag(help: "With --recommend and --apply (or --prefetch --prefetch-receipt), re-tune a stale recommendation over every signed row that fits this Mac and switch only to a strictly better admitted model.")
     var upgrade = false
 
+    @Flag(help: "With --recommend --apply, serve first: benchmark paid-eligible rows smallest first and stop at the first admitted one; the provider's unattended upgrade runs the full sweep later.")
+    var serveFirst = false
+
     @Flag(help: "With --upgrade, run as the provider's unattended check: wait for this provider's stagger offset after a catalog release, and retry the same catalog and binary at most once a day.")
     var unattended = false
 
@@ -188,6 +191,16 @@ struct AutotuneCommand: AsyncParsableCommand {
                minSize > maxSize {
                 throw ValidationError("--min-model-size must be <= --max-model-size")
             }
+            if serveFirst {
+                guard apply else { throw ValidationError("--serve-first requires --apply") }
+                guard !upgrade, !donorMode, !checkOnly, !installedOnly, !prefetch,
+                      !freshnessCheck, prefetchReceipt == nil, candidateModels == nil
+                else {
+                    throw ValidationError("--serve-first cannot be combined with --upgrade, --donor-mode, --check-only, --installed-only, --prefetch, --prefetch-receipt, --freshness-check or --candidate-models")
+                }
+            }
+        } else if serveFirst {
+            throw ValidationError("--serve-first requires --recommend")
         } else {
             _ = try candidatePlan()
         }
@@ -1328,7 +1341,8 @@ struct AutotuneCommand: AsyncParsableCommand {
                 candidateModelIDs: candidateModelFilter,
                 prefetchedArtifacts: prefetchedArtifacts,
                 requiredModelKeys: requiredModelKeys,
-                onCandidateDropped: upgradeDroppedCleanup
+                onCandidateDropped: upgradeDroppedCleanup,
+                serveFirst: serveFirst
             )
         } catch AutotuneContextCalibrationError.deadlineExceeded {
             FileHandle.standardError.write(
@@ -1350,6 +1364,13 @@ struct AutotuneCommand: AsyncParsableCommand {
             result = Self.disclosingInstalledOnlyEstimate(result)
         }
         result.probeDiagnostics = outcomes.diagnostics
+        // A run bounded by --candidate-models measures too little to settle
+        // a sweep a serve-first install still owes.
+        result.partialSweep = AutotuneModelUpgrade.storedPartialSweep(
+            stoppedEarly: outcomes.stoppedEarly,
+            boundedByCandidateModels: candidateModels != nil,
+            priorPartialSweep: (try? RecommendationStateStore.read())?.partialSweep == true
+        )
         if !calibrationActive, !upgradeDecides {
             try RecommendationStateStore.write(result, benchmarks: request.benchmarks)
         }
@@ -1784,6 +1805,16 @@ struct AutotuneCommand: AsyncParsableCommand {
                     }
                 } : nil
             )
+            // SPEC-023-R030 §9.5 item 5: a switch whose evidence was accepted
+            // or queued shows the coordinator's cap refusal as a wait.
+            if upgradeSwitching, configurationApplied,
+               AutotuneModelUpgrade.evidenceRecentlySubmitted(try? HardwareEvidenceOutcomeStore.read(), now: Date()) {
+                do {
+                    try RecommendationStateStore.recordUpgradeSwitch(at: Date())
+                } catch {
+                    FileHandle.standardError.write(Data("[warn] model_upgrade: could not record the switch: \(error)\n".utf8))
+                }
+            }
         } else {
             try applySelectedConfig?()
         }
@@ -2207,11 +2238,28 @@ struct AutotuneCommand: AsyncParsableCommand {
             }
         }
         let resolvedConfig = try? ConfigLoader.load(cli: CLIOverrides(configPath: config))
+        // SPEC-023-R030: a serve-first install serves its starting model for
+        // a day before any upgrade run may stop it, stale or not; after that
+        // its full sweep is owed even while the recommendation reads fresh.
+        let priorState = try? RecommendationStateStore.read()
+        let owesServeFirstSweep = priorState?.partialSweep == true
+        let serveFirstSweepDue = AutotuneModelUpgrade.serveFirstSweepDue(state: priorState, now: Date())
         let status = await RecommendationFreshnessChecker(providerID: resolvedConfig?.providerID).status()
+        // Only the serve's unattended check waits: an attended run (the
+        // re-tune after `malibu-cli update`) must still re-tune a stale one.
+        var trustBlocked = false
+        if case .trustBlocked = status { trustBlocked = true }
+        if unattended, owesServeFirstSweep, !serveFirstSweepDue, !trustBlocked {
+            print("model_upgrade: serve_first_sweep_waiting; the starting model keeps serving for its first day")
+            return
+        }
         switch status {
         case .fresh:
-            print("model_upgrade: recommendation_fresh")
-            return
+            guard serveFirstSweepDue else {
+                print("model_upgrade: recommendation_fresh")
+                return
+            }
+            print("model_upgrade: serve_first_sweep_due")
         case .trustBlocked:
             if let failure = Self.recommendationFreshnessFailure(for: status) {
                 FileHandle.standardError.write(Data(failure.diagnostic.utf8))
@@ -2247,6 +2295,13 @@ struct AutotuneCommand: AsyncParsableCommand {
             rateCard: inputs.rateCard.value,
             localStatusPort: resolvedConfig.port
         )
+        // SPEC-023-R030: the serve checked power when it started this check;
+        // check again before the gate records an attempt, so an unplug does
+        // not spend the day's try.
+        if unattended, SystemPowerSourceReporter().currentPowerSourceState() == .battery {
+            print("model_upgrade: skipped reason=on_battery; the current model keeps serving")
+            return
+        }
         if unattended {
             let gate = AutotuneModelUpgrade.unattendedGate(
                 now: Date(),
@@ -2269,7 +2324,8 @@ struct AutotuneCommand: AsyncParsableCommand {
                 binaryVersion: CoordinatorClient.binaryVersion,
                 providerKey: identity.diversificationID,
                 readRecord: { AutotuneModelUpgrade.readAttempt() },
-                writeRecord: { try AutotuneModelUpgrade.writeAttempt($0) }
+                writeRecord: { try AutotuneModelUpgrade.writeAttempt($0) },
+                ignoreKeeps: owesServeFirstSweep
             )
             switch gate {
             case let .kept(since):

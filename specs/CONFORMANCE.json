@@ -13868,6 +13868,34 @@
       }
     },
     {
+      "requirement_id": "SPEC-023-R030",
+      "spec_id": "SPEC-023",
+      "state": "pending",
+      "implementation": [
+        "phase3-binary/Sources/macprovider-cli/AutotuneRecommend.swift:static func serveFirstOrder(",
+        "phase3-binary/Sources/macprovider-cli/AutotuneRecommend.swift:static func admitsServeFirst(",
+        "phase3-binary/Sources/macprovider-cli/AutotuneModelUpgrade.swift:static func serveFirstSweepDue(",
+        "phase3-binary/Sources/macprovider-cli/AutotuneModelUpgrade.swift:static func unattendedTriggerSuppression(",
+        "phase3-binary/dist/install.sh:staged_cli_supports_serve_first"
+      ],
+      "tests": [
+        "phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift::testServeFirstOrderKeepsPaidRowsSmallestFirst",
+        "phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift::testServeFirstStopsAtTheFirstAdmittedRow",
+        "phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift::testPartialSweepIsStoredOnlyWhenOwedAndReadBack",
+        "phase3-binary/Tests/macprovider-cliTests/AutotuneModelUpgradeTests.swift::testServeFirstSweepIsDueADayAfterTheStartingBenchmark",
+        "phase3-binary/Tests/macprovider-cliTests/AutotuneModelUpgradeTests.swift::testUnattendedTriggerIsSuppressedOnBattery",
+        "phase3-binary/dist/test/install_serve_first.test.sh::run_case"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2801",
+        "rationale": "SPEC-023 v0.22.62 registers serve first: a fresh install benchmarks paid-eligible rows smallest first, serves the first admitted one, and the R029 upgrade runs the owed full sweep a day later, on power. CPU-only ordering, stop, state, due-time and installer-argument tests are mapped; conformance stays pending until a signed CLI release carries the change and a live fresh install is observed serving before the full sweep."
+      }
+    },
+    {
       "requirement_id": "SPEC-042-R015",
       "spec_id": "SPEC-042",
       "state": "pending",

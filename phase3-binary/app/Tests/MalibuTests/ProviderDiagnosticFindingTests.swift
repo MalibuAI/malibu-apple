@@ -436,7 +436,8 @@ final class ProviderDiagnosticFindingTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_788_249_600)
         var snapshot = freshStatusSnapshot(now: now)
         snapshot.state = .reconnecting
-        snapshot.networkState = "not_buyer_serving"
+        // A held CLI reports its trust state, since it is not locally ready.
+        snapshot.networkState = "live_verified"
         snapshot.coordinatorConnected = true
         snapshot.batteryHold = true
         snapshot.diagnosticFindings = ProviderDiagnosticFindingAggregator.aggregate(

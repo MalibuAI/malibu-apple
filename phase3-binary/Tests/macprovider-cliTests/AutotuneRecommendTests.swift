@@ -5569,6 +5569,183 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(prober.probedModels, [artifactPath])
     }
 
+    // SPEC-023-R030: serve-first plans only rows that pass every paid gate
+    // that needs no benchmark, smallest memory need first.
+    func testServeFirstOrderKeepsPaidRowsSmallestFirst() throws {
+        let key = "qwen3-coder-30b-a3b-instruct"
+        var request = try makeRequest(modelKey: key)
+        let row = try XCTUnwrap(request.candidateCatalog.rows[key])
+        var small = row
+        small.minRAMGB = max(1, row.minRAMGB - 4)
+        request.candidateCatalog.rows["a-small"] = small
+        request.demandRank.rows["a-small"] = request.demandRank.rows[key]
+        request.rateCard.rows["a-small"] = try XCTUnwrap(request.rateCard.rowForRecommendation(modelKey: key)?.row)
+        var unpriced = row
+        unpriced.minRAMGB = 1
+        request.candidateCatalog.rows["b-unpriced"] = unpriced
+        request.demandRank.rows["b-unpriced"] = request.demandRank.rows[key]
+
+        let order = AutotuneRecommendationBenchmarker.serveFirstOrder(
+            ["a-small", "b-unpriced", key].sorted(),
+            request: request
+        )
+        XCTAssertEqual(order, ["a-small", key])
+
+        // A row priced only by the rate card's default tier is never served
+        // first: the R029 switch rule would never move to it either.
+        request.rateCard.rows["default"] = try XCTUnwrap(request.rateCard.rowForRecommendation(modelKey: key)?.row)
+        request.candidateCatalog.rows["c-default-priced"] = small
+        request.demandRank.rows["c-default-priced"] = request.demandRank.rows[key]
+        XCTAssertEqual(
+            AutotuneRecommendationBenchmarker.serveFirstOrder(["a-small", "c-default-priced", key], request: request),
+            ["a-small", key]
+        )
+    }
+
+    func testServeFirstPlansTheEightGBPreferenceFirst() throws {
+        let key = "qwen3-coder-30b-a3b-instruct"
+        var request = try makeRequest(modelKey: key)
+        let row = try XCTUnwrap(request.candidateCatalog.rows[key])
+        let bonsai = AutotuneRecommendationBenchmarker.preferred8GBCatalogKey
+        var small = row
+        small.minRAMGB = 2
+        var larger = row
+        larger.minRAMGB = 3
+        request.hardware.memoryGB = 8
+        for (k, r) in [("a-small", small), (bonsai, larger)] {
+            request.candidateCatalog.rows[k] = r
+            request.demandRank.rows[k] = request.demandRank.rows[key]
+            request.rateCard.rows[k] = try XCTUnwrap(request.rateCard.rowForRecommendation(modelKey: key)?.row)
+        }
+        XCTAssertEqual(
+            AutotuneRecommendationBenchmarker.serveFirstOrder(["a-small", bonsai], request: request),
+            [bonsai, "a-small"]
+        )
+    }
+
+    func testServeFirstStopKeepsOnlyTheStopRowsBenchmark() throws {
+        let request = try makeRequest()
+        let key = "qwen3-coder-30b-a3b-instruct"
+        let benchmark = try XCTUnwrap(request.benchmarks[key])
+        var results = ["below-gate": benchmark, key: benchmark]
+        var diagnostics: [String: String] = [:]
+        AutotuneRecommendationBenchmarker.keepOnlyServeFirstRow(key, in: &results, diagnostics: &diagnostics)
+        XCTAssertEqual(Array(results.keys), [key])
+        XCTAssertEqual(diagnostics["below-gate"], "not selected by serve-first")
+    }
+
+    // SPEC-023-R030: serve-first stops at the first admitted row and reports
+    // that the sweep is still owed.
+    func testServeFirstStopsAtTheFirstAdmittedRow() async throws {
+        let key = "qwen3-coder-30b-a3b-instruct"
+        var request = try makeRequest(modelKey: key)
+        request.benchmarks = [:]
+        let row = try XCTUnwrap(request.candidateCatalog.rows[key])
+        let revision = try XCTUnwrap(row.modelRevision)
+        let hub = try tempDir()
+        let snapshot = hub
+            .appendingPathComponent("models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-4bit", isDirectory: true)
+            .appendingPathComponent("snapshots", isDirectory: true)
+            .appendingPathComponent(revision, isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("weights".utf8).write(to: snapshot.appendingPathComponent("weights.bin"))
+        let sha = try ModelArtifactVerifier.canonicalArtifactHash(directory: snapshot)
+        request.candidateCatalog.rows[key]?.modelSHA256 = sha
+        // A smaller copy of the same signed row is planned first.
+        var small = try XCTUnwrap(request.candidateCatalog.rows[key])
+        small.minRAMGB = max(1, row.minRAMGB - 4)
+        request.candidateCatalog.rows["a-small"] = small
+        request.demandRank.rows["a-small"] = request.demandRank.rows[key]
+        request.rateCard.rows["a-small"] = try XCTUnwrap(request.rateCard.rowForRecommendation(modelKey: key)?.row)
+        let artifactPath = try durableArtifactPath(hubRoot: hub, modelID: row.modelID, revision: revision, sha256: sha)
+        let prober = RecordingStage1Prober(results: [
+            artifactPath: .feasible(medianTPS: 500, p95TTFTMS: 100)
+        ])
+        var benchmarker = AutotuneRecommendationBenchmarker(
+            artifactResolver: CachedModelArtifactResolver(hubRoot: hub),
+            runnerFactory: { try CandidateProviderRunner(providerBinaryPath: "/bin/true") },
+            prober: prober,
+            safetySampler: StaticProbeSafetySampler()
+        )
+        // The benchmark is as old as the request, so the §9 age check is real.
+        let requestTime = request.generatedAt
+        benchmarker.clock = { requestTime }
+
+        let outcomes = try await benchmarker.benchmarks(
+            request: request,
+            targetContext: 4_000,
+            gateTTFTMS: 3_000,
+            replicates: 1,
+            port: 18080,
+            serveFirst: true
+        )
+
+        XCTAssertNotNil(outcomes.benchmarks["a-small"])
+        XCTAssertNil(outcomes.benchmarks[key], "serve-first must not probe past the first admitted row")
+        XCTAssertTrue(outcomes.stoppedEarly)
+        XCTAssertEqual(prober.probedModels, [artifactPath])
+    }
+
+    func testPartialSweepIsStoredOnlyWhenOwedAndReadBack() throws {
+        var result = AutotuneRecommendEngine().recommend(try makeRequest())
+        let complete = result.storedStateJSON()
+        XCTAssertFalse(complete.contains("partial_sweep"))
+        let completeState = try JSONDecoder().decode(LastRecommendationState.self, from: Data(complete.utf8))
+        XCTAssertFalse(completeState.partialSweep)
+
+        result.partialSweep = true
+        let owed = try JSONDecoder().decode(
+            LastRecommendationState.self,
+            from: Data(result.storedStateJSON().utf8)
+        )
+        XCTAssertTrue(owed.partialSweep)
+    }
+
+    func testOwedSweepCommitClearsPartialSweepOnSwitchAndKeep() async throws {
+        // The upgrade run is never serve-first and never bounded, so the state
+        // it stores carries no flag even when the prior one owed the sweep.
+        XCTAssertFalse(AutotuneModelUpgrade.storedPartialSweep(
+            stoppedEarly: false, boundedByCandidateModels: false, priorPartialSweep: true
+        ))
+        XCTAssertTrue(AutotuneModelUpgrade.storedPartialSweep(
+            stoppedEarly: true, boundedByCandidateModels: false, priorPartialSweep: false
+        ))
+        XCTAssertTrue(AutotuneModelUpgrade.storedPartialSweep(
+            stoppedEarly: false, boundedByCandidateModels: true, priorPartialSweep: true
+        ))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stateURL = dir.appendingPathComponent("last-recommendation.json")
+        let request = try makeRequest()
+        var owed = AutotuneRecommendEngine().recommend(request)
+        owed.partialSweep = true
+        try RecommendationStateStore.write(owed, benchmarks: request.benchmarks, to: stateURL)
+        XCTAssertTrue(try RecommendationStateStore.read(from: stateURL).partialSweep)
+
+        // Both a switch (config applied) and a keep (no config) write the state.
+        for applies in [true, false] {
+            try RecommendationStateStore.write(owed, benchmarks: request.benchmarks, to: stateURL)
+            var committed = owed
+            committed.partialSweep = AutotuneModelUpgrade.storedPartialSweep(
+                stoppedEarly: false, boundedByCandidateModels: false, priorPartialSweep: true
+            )
+            let applyConfig: (() throws -> Void)? = applies ? { } : nil
+            try await AutotuneCommand.commitModelUpgrade(
+                leaseHeld: { true },
+                applyConfig: applyConfig,
+                commitsDecision: true,
+                writeRecommendationState: {
+                    try RecommendationStateStore.write(committed, benchmarks: request.benchmarks, to: stateURL)
+                },
+                submitHardwareEvidence: {},
+                recordKeep: nil
+            )
+            XCTAssertFalse(try RecommendationStateStore.read(from: stateURL).partialSweep)
+        }
+    }
+
     // #2530 item 1.3: one warm sample must not decide the hard bench gate.
     func testMissesBenchGateFlagsOnlyValidFeasibleGateMisses() throws {
         let request = try makeRequest()

@@ -359,7 +359,10 @@ final class MalibuAgent: ObservableObject {
             await previous.value
         }
         guard !isShuttingDown, !Task.isCancelled else { return }
+        // A cap refusal after an upgrade switched models is a wait:
+        // resubmit, never fall back to a smaller model.
         let pendingTrust = snapshot.lifecycleReason == "autotune_evidence_required"
+            || AgentSnapshotPresenter.isAwaitingUpgradeVerification(snapshot)
         snapshot.hardwareVerificationRetryInProgress = true
         snapshot.hardwareVerificationRetryLastError = nil
         hardwareVerificationRetryTask = Task { [weak self] in
@@ -919,6 +922,14 @@ final class MalibuAgent: ObservableObject {
             snapshot.lifecycleTransitionAt = status.transitionAt
             snapshot.lifecycleState = status.transitionState
             snapshot.lifecycleReason = status.transitionReason
+            if status.transitionReason == "autotune_model_cap_exceeded" {
+                let url = ProviderPaths.current.configFile.deletingLastPathComponent()
+                    .appendingPathComponent("model-upgrade-switch.json")
+                snapshot.modelUpgradeSwitchedAt = (try? Data(contentsOf: url))
+                    .flatMap(AgentSnapshotPresenter.modelUpgradeSwitch(from:))
+            } else {
+                snapshot.modelUpgradeSwitchedAt = nil
+            }
             snapshot.lifecycleAuthority = status.transitionAuthority
             snapshot.lifecycleWriter = status.transitionWriter
             snapshot.lifecycleOperationID = status.transitionOperationID

@@ -802,11 +802,12 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertFalse(fence, "no hold is on, so the failed pause restores serving")
 
         await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
-        let laterPause = Task { await client.pauseByOperator() }
-        while !(await client.operatorPauseInProgressForTest()) { await Task.yield() }
         let none = await client.reregisterPendingForTest()
         XCTAssertFalse(none, "a later pause starts with no re-register pending")
-        _ = await laterPause.value
+        let laterPause = await client.pauseByOperator()
+        XCTAssertEqual(laterPause, .accepted)
+        let stillNone = await client.reregisterPendingForTest()
+        XCTAssertFalse(stillNone)
     }
 
     func testBatteryHoldWhosePublishFailedIsPublishedAgainOnReconnect() async throws {

@@ -5843,7 +5843,8 @@ struct ServeCommand: AsyncParsableCommand {
                         autotuneCandidate: upgradeTriggerCandidate,
                         noJoin: upgradeTriggerNoJoin,
                         isolateLifecycle: upgradeTriggerIsolated,
-                        operatorPaused: await providerStatus.operatorPauseFence
+                        operatorPaused: await providerStatus.operatorPauseFence,
+                        onBattery: SystemPowerSourceReporter().currentPowerSourceState() == .battery
                     ),
                     detected: try? ProviderConflictDetector().detect(),
                     servePID: getpid(),

@@ -206,6 +206,57 @@ enum AutotuneModelUpgrade {
         return outcome.artifacts.sorted { $0.modelKey < $1.modelKey }
     }
 
+    /// SPEC-023-R030: how long a serve-first install serves on its starting
+    /// model before the owed full sweep may stop it.
+    static let serveFirstSweepDelay: TimeInterval = 24 * 60 * 60
+    static let serveFirstFutureSkew: TimeInterval = 60 * 60
+
+    /// SPEC-023-R030: the `partial_sweep` a committing run stores. Only a
+    /// serve-first stop sets it; a run bounded by --candidate-models keeps an
+    /// owed one. An R029 upgrade run (never serve-first, never bounded)
+    /// therefore always clears it, whether it switches or keeps.
+    static func storedPartialSweep(
+        stoppedEarly: Bool,
+        boundedByCandidateModels: Bool,
+        priorPartialSweep: Bool
+    ) -> Bool {
+        stoppedEarly || (boundedByCandidateModels && priorPartialSweep)
+    }
+
+    /// SPEC-023-R030 §9.5 item 5: for this long after an upgrade switched
+    /// models, a cap refusal is shown as verification pending (operator
+    /// approval can take hours). Display only; admission is the
+    /// coordinator's. The app's twin is
+    /// `AgentSnapshotPresenter.upgradeVerificationWindow`.
+    static let upgradeVerificationWindow: TimeInterval = 24 * 60 * 60
+
+    static func upgradeAwaitingVerification(switchedAt: Date?, now: Date) -> Bool {
+        guard let switchedAt else { return false }
+        let age = now.timeIntervalSince(switchedAt)
+        return age >= -60 && age <= upgradeVerificationWindow
+    }
+
+    /// The evidence this run just submitted was accepted or queued.
+
+    static func evidenceRecentlySubmitted(_ outcome: HardwareEvidenceOutcome?, now: Date) -> Bool {
+        guard let outcome, outcome.outcome == "submitted" || outcome.outcome == "pending",
+              let at = ISO8601DateFormatter.autotuneInternet.date(from: outcome.recordedAt) else { return false }
+        let age = now.timeIntervalSince(at)
+        return age >= -60 && age <= 60 * 60
+    }
+
+    /// True when a serve-first install still owes its full sweep and its
+    /// recommendation is at least `serveFirstSweepDelay` old.
+    static func serveFirstSweepDue(state: LastRecommendationState?, now: Date) -> Bool {
+        guard let state, state.partialSweep else { return false }
+        // Anchored on when the recommendation was made, not on its benchmark:
+        // a reused cached probe can be days older than the install. A
+        // recommendation dated in the future (clock skew) is treated as due
+        // so it cannot hold the sweep forever.
+        let age = now.timeIntervalSince(state.generatedAt)
+        return age >= serveFirstSweepDelay || age < -serveFirstFutureSkew
+    }
+
     /// R029 step 5: measured catalog bench gates are hard for an automatic
     /// switch. Unmeasured advisory rows (`never_benched`, `runtime_validated_only`)
     /// are instead checked against a hard runtime SLA floor (zero swap/thermal
@@ -1119,7 +1170,8 @@ enum AutotuneModelUpgrade {
         binaryVersion: String,
         providerKey: String,
         readRecord: () -> AttemptRecord?,
-        writeRecord: (AttemptRecord) throws -> Void
+        writeRecord: (AttemptRecord) throws -> Void,
+        ignoreKeeps: Bool = false
     ) -> UnattendedGate {
         var record = readRecord() ?? AttemptRecord()
         if record.binaryVersion != binaryVersion || record.binaryFirstSeenAt == nil {
@@ -1132,7 +1184,9 @@ enum AutotuneModelUpgrade {
             }
         }
         let key = inputsKey(inputDigests: inputDigests, binaryVersion: binaryVersion)
-        if let kept = record.keeps.last(where: { $0.inputsKey == key }) {
+        // SPEC-023-R030: a keep recorded before a serve-first install does not
+        // cover the sweep it owes; the stagger and daily retry still apply.
+        if !ignoreKeeps, let kept = record.keeps.last(where: { $0.inputsKey == key }) {
             return .kept(since: kept.attemptedAt)
         }
         let anchor = staggerAnchor(feedGeneratedAt: feedGeneratedAt, binaryFirstSeenAt: record.binaryFirstSeenAt)
@@ -1363,7 +1417,8 @@ enum AutotuneModelUpgrade {
         autotuneCandidate: Bool,
         noJoin: Bool,
         isolateLifecycle: Bool,
-        operatorPaused: Bool
+        operatorPaused: Bool,
+        onBattery: Bool = false
     ) -> String? {
         if autotuneCandidate { return "autotune_candidate" }
         // A lab `serve --no-join` or `--isolate-lifecycle` serve must never
@@ -1376,6 +1431,9 @@ enum AutotuneModelUpgrade {
             return "pool_model_id"
         }
         if operatorPaused { return "operator_paused" }
+        // SPEC-023-R030: the sweep stops the provider and runs the GPU hard;
+        // it runs only on external power, even with pause_on_battery off.
+        if onBattery { return "on_battery" }
         return nil
     }
 

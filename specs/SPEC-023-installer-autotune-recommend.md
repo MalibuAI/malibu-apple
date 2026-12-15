@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.61
+version: v0.22.62
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,25 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.62 (2026-12-15, Related: #2801)** — §9.5 `SPEC-023-R030`
+  serve first. `autotune --recommend --apply --serve-first` plans only rows
+  that pass the pre-benchmark §5 gates, smallest `min_ram_gb` first, and
+  stops at the first row that is paid-eligible with its benchmark and clears
+  the R029 step 5 bench gate; a cached admitted probe counts. The stored
+  recommendation then carries `partial_sweep: true`. The fresh installer path
+  passes the flag when the staged CLI supports it, unless
+  `MACPROVIDER_CANDIDATE_MODELS` is set or `MACPROVIDER_SERVE_FIRST=0`. The
+  owed sweep is the R029 upgrade: a `partial_sweep` recommendation that is
+  otherwise fresh becomes eligible 24 hours after the recommendation (the
+  unattended check stops nothing before then, stale or not; the re-tune
+  after `malibu-cli update` is not held; a recorded keep does not skip it,
+  though the stagger and daily retry still apply), and the first upgrade
+  run that commits its decision clears the flag. The unattended trigger,
+  and the unattended run again before its gate, skip on battery power
+  (reason `on_battery`). After an upgrade switch, a cap refusal reads as
+  verification pending for 24 hours (§9.5 item 5).
+  Hardware evidence, `--freshness-check` and the §9 freshness rules are
+  unchanged.
 - **v0.22.61 (2026-12-05)** — One-release intake. §16.3: a new key MAY be
   listed and promoted to `recommendable` in the same release; the "listed in
   a prior release" promotion condition is removed. A `listed` row cannot
@@ -3788,6 +3807,68 @@ use it.
      anything is downloaded or stopped.
    The installer and a manual `malibu-cli update` do not pass `--unattended`
    and are not staggered.
+
+### 9.5 Serve first (v0.22.62)
+
+**SPEC-023-R030 — Serve first.**
+A fresh install MUST NOT wait for the full paid-yield sweep before it serves.
+
+1. **Plan.** `autotune --recommend --apply --serve-first` plans only rows
+   that pass the pre-benchmark §5 gates (the R029 step 1 predicate) and have
+   their own rate-card row (not the `default` tier, which R029 also refuses
+   for a switch), ordered by `min_ram_gb` ascending, ties by catalog key; on
+   an 8 GB Mac the §4.1 preferred row is planned first. It cannot be combined with
+   `--upgrade`, `--donor-mode`, `--check-only`, `--installed-only`,
+   `--prefetch`, `--prefetch-receipt`, `--freshness-check` or
+   `--candidate-models`; `--max-model-size` still bounds it.
+2. **Stop.** The run stops after the first row whose benchmark (fresh, or a
+   cached probe admitted under §9) is paid-eligible under §5 and clears the
+   R029 step 5 bench gate. The selection then sees only that row's
+   benchmark, so the served row is the one that cleared the gate; rows
+   probed before it keep a diagnostic and their cached probes. When no
+   planned row qualifies, every planned row is probed; rows outside the plan
+   are not probed, since they cannot be selected for paid serving. The donor
+   fallback runs without the flag. The selection, apply, state and hardware
+   evidence steps are unchanged.
+3. **Owed sweep.** A run that stopped before probing every planned row
+   stores `partial_sweep: true` in `last-recommendation.json`; the field is
+   omitted otherwise. The §9 freshness rules and `--freshness-check` ignore
+   it, and a run bounded by `--candidate-models` keeps a flag already set.
+   While `partial_sweep` is set, `autotune --recommend --upgrade` exits
+   without stopping or downloading anything until 24 hours have passed since
+   the recommendation's `generated_at`, stale or not (a `generated_at` more
+   than an hour in the future counts as due); this wait applies only to the
+   serve's unattended check, so the re-tune after `malibu-cli update` still
+   re-tunes a stale recommendation. After that the sweep becomes eligible even if the recommendation
+   reads fresh, and a keep recorded for the same inputs does not skip it.
+   The R029 stagger, retry, idle and switch rules still apply, so it starts
+   between 24 hours and about 78 hours after install (the 48-hour stagger is
+   anchored when the gate first runs, plus up to one 6-hour tick); idle means
+   no buyer request in flight or queued. The first upgrade run that commits its decision (switch or keep)
+   stores the recommendation without the flag, as R029 does for a stale one;
+   a run that fails before committing leaves the flag and retries under the
+   R029 once-a-day rule.
+4. **Power.** The serve's unattended upgrade trigger MUST NOT start a check
+   while the Mac runs on battery (suppression reason `on_battery`), whatever
+   `pause_on_battery` says, and the unattended run MUST check again after its
+   gate and before it downloads or stops anything.
+5. **Admission.** The starting model's hardware evidence covers only the
+   rows probed. When the owed sweep switches to a row above that evidence's
+   admission ceiling, the coordinator refuses the provider's hello with
+   `autotune_model_cap_exceeded` until the new evidence is verified; the CLI
+   treats that refusal as non-fatal and keeps reconnecting, as after any
+   R029 switch. An upgrade that switched models with its evidence accepted
+   or queued records `model-upgrade-switch.json` (any later committed
+   recommendation removes it). For 24 hours after that switch,
+   `malibu-cli status` and the app show the refusal as hardware
+   verification pending, and the app's retry resubmits evidence instead of
+   applying a smaller model; retries do not extend the window. After that,
+   or without a recorded switch, it reads as a failure, as before. Reconnecting as soon as verification lands is a #2801
+   follow-up.
+6. **Installer.** On the fresh path the installer passes `--serve-first`
+   when the staged CLI's `autotune --help` lists it, unless
+   `MACPROVIDER_CANDIDATE_MODELS` is set, an upgrade re-tune is running, or
+   `MACPROVIDER_SERVE_FIRST=0`. Retries and the donor fallback are unchanged.
 
 ## 10. Goodhart mitigations
 

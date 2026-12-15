@@ -583,6 +583,36 @@ final class AgentSnapshotPresenterTests: XCTestCase {
         XCTAssertEqual(AgentSnapshotPresenter.short(snapshot), "Serving")
     }
 
+    func testCapRefusalAfterAnUpgradeSwitchReadsAsPending() throws {
+        let switchedAt = Date().addingTimeInterval(-3 * 3_600)
+        let record = Data(#"{"switched_at":"\#(ISO8601DateFormatter().string(from: switchedAt))"}"#.utf8)
+        let parsed = try XCTUnwrap(AgentSnapshotPresenter.modelUpgradeSwitch(from: record))
+        XCTAssertEqual(parsed.timeIntervalSince1970, switchedAt.timeIntervalSince1970, accuracy: 1)
+        XCTAssertNil(AgentSnapshotPresenter.modelUpgradeSwitch(from: Data("{}".utf8)))
+        // The exact form the CLI writes (internet date-time, UTC, no fraction).
+        XCTAssertEqual(
+            AgentSnapshotPresenter.modelUpgradeSwitch(from: Data(#"{"switched_at":"2026-12-15T10:00:00Z"}"#.utf8))?.timeIntervalSince1970,
+            1_797_328_800
+        )
+
+        var waiting = AgentSnapshot.empty
+        waiting.state = .reconnecting
+        waiting.currentModelID = "llama"
+        waiting.lifecycleState = "catalog_incompatible"
+        waiting.lifecycleReason = "autotune_model_cap_exceeded"
+        waiting.modelUpgradeSwitchedAt = parsed
+        XCTAssertEqual(AgentSnapshotPresenter.publicStatus(waiting).title, "Pending hardware verification")
+        XCTAssertEqual(AgentSnapshotPresenter.short(waiting), "Pending")
+
+        // Past the window, or with no upgrade switch, it is a failure again.
+        var stale = waiting
+        stale.modelUpgradeSwitchedAt = Date().addingTimeInterval(-2 * AgentSnapshotPresenter.upgradeVerificationWindow)
+        XCTAssertEqual(AgentSnapshotPresenter.publicStatus(stale).title, "Not eligible: admission evidence failed")
+        var none = waiting
+        none.modelUpgradeSwitchedAt = nil
+        XCTAssertEqual(AgentSnapshotPresenter.publicStatus(none).title, "Not eligible: admission evidence failed")
+    }
+
     func testPublicStatusDistinguishesHardwareVerificationFromGenericReconnect() {
         var pending = AgentSnapshot.empty
         pending.state = .reconnecting

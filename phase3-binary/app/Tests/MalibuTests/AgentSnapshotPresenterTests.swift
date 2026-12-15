@@ -2069,8 +2069,9 @@ final class AgentSnapshotPresenterTests: XCTestCase {
 
         let publicStrings = (
             DashboardCopy.defaultPublicStrings(snapshot) + [
-                OnboardingCopy.intro,
-                OnboardingCopy.introDetail,
+                OnboardingCopy.earnStartingModelLine(ramGB: 16),
+                OnboardingCopy.testingModelTitle,
+                OnboardingCopy.testingModelDetail("org/model"),
                 OnboardingCopy.idleDetail,
                 OnboardingCopy.installingFallback,
                 OnboardingCopy.importingProviderAccess,

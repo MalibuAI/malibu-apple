@@ -16,6 +16,8 @@ final class LaunchProviderController: ObservableObject {
         case runningCLIInstall
         case startingAgent
         case importingProviderCredential
+        /// #2801: a real request to the loaded model before "Provider live".
+        case testingModel(model: String)
         case live(model: String, tier: TrustTier)
         case failed(stage: String, retryable: Bool, message: String)
     }
@@ -54,6 +56,8 @@ final class LaunchProviderController: ObservableObject {
         var waitBeforeImportRetry: @MainActor () async throws -> Void
         /// The model the running provider reports as loaded, if any (#2801).
         var loadedModel: @MainActor () -> String? = { nil }
+        /// #2801: one request to the loaded model on this Mac.
+        var testLoadedModel: @MainActor () async -> ModelSelfTest.Outcome = { .passed }
         var runLocalOnlySetup: @MainActor (
             String,
             @escaping @Sendable @MainActor (String) -> Void
@@ -109,6 +113,12 @@ final class LaunchProviderController: ObservableObject {
                           snapshot.currentModelLoaded != false,
                           let model = snapshot.currentModelID, !model.isEmpty else { return nil }
                     return model
+                },
+                testLoadedModel: {
+                    await ModelSelfTest.run(
+                        port: ProviderConfig.readDirectInferencePort(),
+                        transport: LocalChatTransport()
+                    )
                 }
             )
         }
@@ -210,6 +220,11 @@ final class LaunchProviderController: ObservableObject {
             await launchLocalOnly(model: model)
             return
         }
+        if failedStage == "selfTest" {
+            // The install and attach already succeeded: test the model again.
+            await finalizeInstall()
+            return
+        }
         await launch()
     }
 
@@ -283,6 +298,7 @@ final class LaunchProviderController: ObservableObject {
         do {
             stage = .runningCLIInstall
             installLogLines = []
+            await registerLoginItemAtInstallStart()
             if ProviderConfig.readLocalOnly() {
                 try? await ProviderConfig.clearLocalOnlyFlagViaControlSocketOrLocal()
             }
@@ -325,6 +341,7 @@ final class LaunchProviderController: ObservableObject {
     private func finalizeExistingInstall(logLine: String) async {
         installLogLines = [logLine]
         guard !Task.isCancelled else { return }
+        await registerLoginItemAtInstallStart()
         if await dependencies.appIdentityConfigured() {
             await finalizeInstall()
             return
@@ -375,11 +392,31 @@ final class LaunchProviderController: ObservableObject {
                     ?? ProviderLogDiagnostics.timeoutMessage(logHint: ProviderLogDiagnostics.logHint())
                 throw launchdMonitorUnavailableError(message: message)
             }
-            try await dependencies.registerLoginItem()
             let model = dependencies.loadedModel() ?? dependencies.readConfigModel() ?? "installed"
-            stage = .live(model: model, tier: .provisional)
+            stage = .testingModel(model: model)
+            if case let .failed(reason) = await dependencies.testLoadedModel() {
+                stage = .failed(
+                    stage: "selfTest",
+                    retryable: true,
+                    message: OnboardingCopy.selfTestFailed(model: model, reason: reason)
+                )
+                return
+            }
+            stage = .live(model: dependencies.loadedModel() ?? model, tier: .provisional)
         } catch {
             stage = .failed(stage: "cliInstall", retryable: true, message: error.localizedDescription)
+        }
+    }
+
+    /// #2801: register the login item when setup starts, so Malibu reopens
+    /// and keeps watching the provider if the Mac restarts mid-install. A
+    /// refusal (for example, Login Items turned off for Malibu) does not
+    /// block setup; it is noted in the install log.
+    private func registerLoginItemAtInstallStart() async {
+        do {
+            try await dependencies.registerLoginItem()
+        } catch {
+            installLogLines.append(OnboardingCopy.loginItemNotAdded(LogTailBuffer.redacted(error.localizedDescription)))
         }
     }
 

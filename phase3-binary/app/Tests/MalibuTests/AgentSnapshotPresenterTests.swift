@@ -2069,8 +2069,15 @@ final class AgentSnapshotPresenterTests: XCTestCase {
 
         let publicStrings = (
             DashboardCopy.defaultPublicStrings(snapshot) + [
-                OnboardingCopy.intro,
-                OnboardingCopy.introDetail,
+                OnboardingCopy.earnStartingModelLine(ramGB: 16),
+                OnboardingCopy.testingModelTitle,
+                OnboardingCopy.testingModelDetail("org/model"),
+                OnboardingCopy.selfTestFailed(model: "org/model", reason: ModelSelfTest.timedOutMessage(180)),
+                OnboardingCopy.selfTestSkippedOutdated,
+                OnboardingCopy.installedOnBatteryTitle,
+                OnboardingCopy.installedOnBatteryDetail("org/model"),
+                OnboardingCopy.loginItemNotAdded("Login Items are off"),
+                OnboardingCopy.startingModelLine(model: "org/model", rows: [], ramGB: 16, downloadBytes: nil),
                 OnboardingCopy.idleDetail,
                 OnboardingCopy.installingFallback,
                 OnboardingCopy.importingProviderAccess,

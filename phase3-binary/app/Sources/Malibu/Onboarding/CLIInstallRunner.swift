@@ -376,7 +376,8 @@ enum CLIInstallRunner {
                 if let percentLabel { return "Downloading model: \(percentLabel)" }
                 return "Downloading model…"
             }
-            return "\(stage.title): \(detail)"
+            // The detail is a full sentence that already names the stage.
+            return detail.isEmpty ? stage.title : detail
         }
 
         private static func gb(_ bytes: Double) -> String {

@@ -175,7 +175,7 @@ final class LaunchProviderControllerTests: XCTestCase {
         } else {
             XCTFail("expected failed cliInstall stage")
         }
-        XCTAssertEqual(harness.loginItemRegistrations, 0)
+        XCTAssertEqual(harness.loginItemRegistrations, 1)
         XCTAssertEqual(harness.startAgentRuns, 0)
         XCTAssertEqual(harness.monitorRuns, 0)
     }
@@ -193,7 +193,7 @@ final class LaunchProviderControllerTests: XCTestCase {
         } else {
             XCTFail("expected failed cliInstall stage after monitor timeout")
         }
-        XCTAssertEqual(harness.loginItemRegistrations, 0)
+        XCTAssertEqual(harness.loginItemRegistrations, 1)
         XCTAssertEqual(harness.startAgentRuns, 0)
     }
 
@@ -403,7 +403,7 @@ final class LaunchProviderControllerTests: XCTestCase {
         XCTAssertEqual(harness.cliImportRuns, 1)
         XCTAssertEqual(harness.monitorRuns, 0)
         XCTAssertEqual(harness.importRetryWaits, 0)
-        XCTAssertEqual(harness.loginItemRegistrations, 0)
+        XCTAssertEqual(harness.loginItemRegistrations, 1)
         XCTAssertEqual(harness.startAgentRuns, 0)
         if case let .failed(stage, retryable, message) = controller.stage {
             XCTAssertEqual(stage, "identityImport")
@@ -448,7 +448,7 @@ final class LaunchProviderControllerTests: XCTestCase {
             2 * (MalibuOnboardingTimeouts.providerTokenImportRetryAttempts + 1)
         )
         XCTAssertEqual(harness.monitorRuns, 2)
-        XCTAssertEqual(harness.loginItemRegistrations, 0)
+        XCTAssertEqual(harness.loginItemRegistrations, 2)
         XCTAssertEqual(harness.startAgentRuns, 0)
         XCTAssertEqual(harness.importRetryWaits, 2 * (MalibuOnboardingTimeouts.providerTokenImportRetryAttempts - 1))
         if case let .failed(stage, retryable, message) = controller.stage {
@@ -476,7 +476,7 @@ final class LaunchProviderControllerTests: XCTestCase {
         XCTAssertEqual(harness.cliInstallRuns, 0)
         XCTAssertEqual(harness.cliImportRuns, 1)
         XCTAssertEqual(harness.monitorRuns, 0)
-        XCTAssertEqual(harness.loginItemRegistrations, 0)
+        XCTAssertEqual(harness.loginItemRegistrations, 1)
         XCTAssertEqual(harness.startAgentRuns, 0)
         XCTAssertEqual(harness.importRetryWaits, 0)
         if case let .failed(stage, retryable, message) = controller.stage {
@@ -507,7 +507,9 @@ final class LaunchProviderControllerTests: XCTestCase {
         }
     }
 
-    func testAttachFailureDoesNotRegisterLoginItemOrMarkLive() async {
+    /// #2801 step 6: the login item is registered when setup starts, so a
+    /// failed attach still leaves Malibu reopening at login, but not live.
+    func testLoginItemIsRegisteredAtInstallStartAndAttachFailureIsNotLive() async {
         let harness = Harness()
         harness.attachHealthy = false
         harness.providerStartFailureMessage = "provider attach failed"
@@ -519,7 +521,7 @@ final class LaunchProviderControllerTests: XCTestCase {
         XCTAssertEqual(harness.cliImportRuns, 1)
         XCTAssertEqual(harness.monitorRuns, 1)
         XCTAssertEqual(harness.startAgentRuns, 1)
-        XCTAssertEqual(harness.loginItemRegistrations, 0)
+        XCTAssertEqual(harness.loginItemRegistrations, 1)
         if case let .failed(stage, retryable, message) = controller.stage {
             XCTAssertEqual(stage, "cliInstall")
             XCTAssertTrue(retryable)
@@ -541,6 +543,89 @@ final class LaunchProviderControllerTests: XCTestCase {
         await controller.launch()
 
         XCTAssertEqual(controller.stage, .live(model: "mlx-community/Qwen3-8B-4bit", tier: .provisional))
+    }
+
+    func testALoginItemRefusalDoesNotBlockSetup() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        dependencies.registerLoginItem = {
+            throw NSError(domain: "tests", code: 9, userInfo: [NSLocalizedDescriptionKey: "Login Items are off"])
+        }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(controller.stage, .live(model: harness.configModel, tier: .provisional))
+        XCTAssertTrue(controller.installLogLines.contains(OnboardingCopy.loginItemNotAdded("Login Items are off")))
+    }
+
+    /// #2801 step 6: "Provider live" only after a request to the loaded model.
+    func testFailedModelTestIsNotLiveAndRetryOnlyRetestsTheModel() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        var outcomes: [ModelSelfTest.Outcome] = [.failed("timed out"), .passed]
+        var tests = 0
+        dependencies.testLoadedModel = {
+            tests += 1
+            return outcomes.removeFirst()
+        }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(
+            controller.stage,
+            .failed(
+                stage: "selfTest",
+                retryable: true,
+                message: OnboardingCopy.selfTestFailed(model: harness.configModel, reason: "timed out")
+            )
+        )
+        await controller.retry()
+        XCTAssertEqual(tests, 2)
+        XCTAssertEqual(harness.cliInstallRuns, 1)
+        XCTAssertEqual(controller.stage, .live(model: harness.configModel, tier: .provisional))
+    }
+
+    func testAnOutdatedProviderGoesLiveWithoutATestRequest() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        dependencies.testLoadedModel = { .providerOutdated }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(controller.stage, .live(model: harness.configModel, tier: .provisional))
+        XCTAssertTrue(controller.installLogLines.contains(OnboardingCopy.selfTestSkippedOutdated))
+    }
+
+    func testABatteryHeldProviderIsNotShownAsLive() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        dependencies.batteryHeld = { true }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(controller.stage, .pausedOnBattery(model: harness.configModel))
+    }
+
+    /// Opening the window on a running provider is not a setup request: the
+    /// login item is registered once it is found live, not before.
+    func testPassiveAttachRegistersTheLoginItemOnlyWhenLive() async {
+        let harness = Harness()
+        harness.localInstallSucceeded = true
+        harness.appIdentityConfigured = true
+        harness.attachHealthy = false
+        let controller = freshController(harness)
+
+        await controller.refreshFromExistingInstall()
+
+        XCTAssertEqual(harness.loginItemRegistrations, 0)
     }
 
     private func freshController(

@@ -30,13 +30,58 @@ enum OnboardingWindow {
 }
 
 enum OnboardingCopy {
-    static let intro = "Launch Provider installs and configures provider software on this Mac."
-    static let introDetail = "Malibu monitors the background provider and shows earnings here while setup continues."
     static let idleDetail = "Installs provider software, picks a model, and registers this Mac for customer work."
     static let repairDetail = "Repairs the background service while preserving your provider identity and downloaded model files."
     static let installingFallback = "Installing provider software. This screen shows each step as it starts."
     static let importingProviderAccess = "Confirming saved provider access before Malibu attaches."
     static let liveDetailPrefix = "Using"
+    static let testingModelTitle = "Testing the model"
+
+    static func testingModelDetail(_ model: String) -> String {
+        "Sending one test request to \(model) on this Mac."
+    }
+
+    static func selfTestFailed(model: String, reason: String) -> String {
+        "The provider started, but a test request to \(model) did not complete. \(reason)"
+    }
+
+    static let selfTestSkippedOutdated = "This provider software is too old for a local test request, so Malibu marked it live without one."
+    static let selfTestOpenAnyway = "Open Malibu"
+    static let installedOnBatteryTitle = "Installed · paused on battery"
+    static func installedOnBatteryDetail(_ model: String) -> String {
+        "\(model) is installed on this Mac. It takes no customer work on battery; plug in and Malibu shows when it starts serving."
+    }
+
+    static func loginItemNotAdded(_ reason: String) -> String {
+        "Malibu could not add itself to Login Items, so it will not reopen after a restart: \(reason)"
+    }
+
+    /// The Earn path's starting point (#2801 step 6): the Mac's memory and the
+    /// rule the installer uses, before any model is known.
+    static func earnStartingModelLine(ramGB: Int) -> String {
+        "This Mac has \(ramGB) GB of memory. Malibu starts serving a paid model that fits and checks larger ones later in the background."
+    }
+
+    /// The starting model with its RAM fit from the signed catalog, when the
+    /// catalog has its row, and the download size the installer printed for
+    /// it (#2801 step 6).
+    static func startingModelLine(
+        model: String,
+        rows: [MalibuModelRow],
+        ramGB: Int,
+        downloadBytes: Double?
+    ) -> String {
+        let row = rows.first { $0.id == model || $0.displayID == model || $0.warmLoadModelID == model }
+        var parts = ["\(liveDetailPrefix) \(model)"]
+        if row?.fit == "fits" {
+            parts.append("Fits this Mac (\(ramGB) GB)")
+        }
+        if let downloadBytes, downloadBytes > 0 {
+            let gigabytes = (downloadBytes / 1_073_741_824).formatted(.number.precision(.fractionLength(1)))
+            parts.append("\(gigabytes) GB download")
+        }
+        return parts.joined(separator: " · ") + "."
+    }
     static let referralCaption = "Paste the code or malibu.tech/j#... link from the person who invited you. Malibu sends it once during setup and does not store the invite."
     static let referralChecking = "Checking provider software..."
     static let earnTitle = "Earn with this Mac"
@@ -131,7 +176,7 @@ private struct OnboardingRootView: View {
         // Download sizes for the local picker come from the signed catalog.
         .task {
             await models.refresh(
-                currentModelID: nil,
+                currentModelID: agent.snapshot.currentModelID,
                 peer: MalibuModelPeerEvidence(snapshot: agent.snapshot),
                 background: true
             )
@@ -157,6 +202,10 @@ private struct OnboardingRootView: View {
                         detail: OnboardingCopy.earnDetail
                     ) {
                         VStack(alignment: .leading, spacing: 10) {
+                            Text(OnboardingCopy.earnStartingModelLine(ramGB: LocalStarterModel.currentMacRAMGB()))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("malibu.onboarding.earn.startingModel")
                             referralAvailability
                             launchButton(title: "Launch Provider")
                                 .keyboardShortcut(.defaultAction)
@@ -195,8 +244,7 @@ private struct OnboardingRootView: View {
         case .runningCLIInstall:
             stageRow(
                 title: "Installing provider",
-                detail: controller.installProgress?.detail
-                    ?? OnboardingCopy.installingFallback
+                detail: OnboardingCopy.installingFallback
             ) {
                 VStack(alignment: .leading, spacing: 10) {
                     installProgressMeter
@@ -223,10 +271,46 @@ private struct OnboardingRootView: View {
             ) {
                 ProgressView().controlSize(.small)
             }
+        case let .testingModel(model):
+            stageRow(
+                title: OnboardingCopy.testingModelTitle,
+                detail: OnboardingCopy.testingModelDetail(model)
+            ) {
+                ProgressView().controlSize(.small)
+            }
         case let .live(model, _):
             VStack(alignment: .leading, spacing: 16) {
-                stageRow(title: "Provider live", detail: "\(OnboardingCopy.liveDetailPrefix) \(model).") {
+                stageRow(
+                    title: "Provider live",
+                    detail: OnboardingCopy.startingModelLine(
+                        model: model,
+                        rows: models.rows,
+                        ramGB: LocalStarterModel.currentMacRAMGB(),
+                        downloadBytes: controller.startingModelDownloadBytes
+                    )
+                ) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                }
+                Button("Open Malibu") { onDone() }
+                    // The installed CLI's signed catalog gives the fit and size.
+                    .task(id: model) {
+                        await models.refresh(
+                            currentModelID: agent.snapshot.currentModelID,
+                            peer: MalibuModelPeerEvidence(snapshot: agent.snapshot),
+                            background: true
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(MalibuBrand.coral)
+                    .keyboardShortcut(.defaultAction)
+            }
+        case let .pausedOnBattery(model):
+            VStack(alignment: .leading, spacing: 16) {
+                stageRow(
+                    title: OnboardingCopy.installedOnBatteryTitle,
+                    detail: OnboardingCopy.installedOnBatteryDetail(model)
+                ) {
+                    Image(systemName: "battery.50").foregroundStyle(.secondary)
                 }
                 Button("Open Malibu") { onDone() }
                     .buttonStyle(.borderedProminent)
@@ -245,6 +329,11 @@ private struct OnboardingRootView: View {
                     }
                     if retryable {
                         launchButton(title: "Retry")
+                    }
+                    if stage == "selfTest" {
+                        // The provider is installed and attached; the Mac
+                        // is usable while the model test is retried later.
+                        Button(OnboardingCopy.selfTestOpenAnyway) { onDone() }
                     }
                     advancedFailureDisclosure(message: message)
                 }

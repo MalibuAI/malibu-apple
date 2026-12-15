@@ -726,7 +726,9 @@ final class MalibuAgent: ObservableObject {
     // MARK: - Private
 
     /// Attach to an existing launchd-managed provider (CLI install track).
-    /// Returns true when local /v1/health is reachable on the configured port.
+    /// Returns true when local /v1/health is reachable on the configured port
+    /// and the provider serves, or when its identity-matched status shows it
+    /// held on battery with the model loaded (#2801 step 4).
     @discardableResult
     func monitorInstalledProviderIfPresent(
         timeout: TimeInterval = MalibuOnboardingTimeouts.firstServingFrameSec
@@ -748,14 +750,14 @@ final class MalibuAgent: ObservableObject {
         let deadline = Date().addingTimeInterval(max(1, timeout))
         let pollInterval: TimeInterval = 2
         while Date() < deadline {
-            if await InstalledProviderMonitor.isHealthy(port: port) {
+            if await InstalledProviderMonitor.isHealthyOrHeldOnBattery(port: port) {
                 monitorsLaunchdProvider = true
                 providerStartFailure = nil
                 await applyProviderSnapshot(port: port)
                 await refreshAdmissionIdentityRecoveryDiagnosis()
                 await attachInstalledProviderControlIfAvailable()
                 scheduleAppAttestEnrollment()
-                return snapshot.state == .serving
+                return snapshot.state == .serving || snapshot.batteryHold
             }
             if let failure = diagnosedProviderFailure() {
                 providerStartFailure = failure

@@ -799,6 +799,15 @@ enum InstalledProviderMonitor {
         await fetchHealth(port: port, timeout: timeout)?.ready == true
     }
 
+    /// #2801: a provider held on battery (step 4) answers `/v1/health` with
+    /// 503 by design. With its model loaded it is installed and running, so
+    /// setup and attach accept it; Malibu then shows "Paused on battery".
+    static func isHealthyOrHeldOnBattery(port: Int) async -> Bool {
+        if await isHealthy(port: port) { return true }
+        guard let status = await fetchStatus(port: port, timeout: 3) else { return false }
+        return status.batteryHold && status.modelLoaded == true
+    }
+
     static func fetchHealth(port: Int, timeout: TimeInterval = 2) async -> HealthSnapshot? {
         let url = URL(string: "http://127.0.0.1:\(port)/v1/health")!
         var request = URLRequest(url: url)

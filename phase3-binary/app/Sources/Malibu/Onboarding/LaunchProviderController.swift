@@ -16,7 +16,13 @@ final class LaunchProviderController: ObservableObject {
         case runningCLIInstall
         case startingAgent
         case importingProviderCredential
+        /// #2801: a real request to the loaded model before "Provider live".
+        case testingModel(model: String)
         case live(model: String, tier: TrustTier)
+        /// Installed and its model answered, but the provider is held on
+        /// battery (step 4): the coordinator has not confirmed it serves yet,
+        /// so this is not shown as live.
+        case pausedOnBattery(model: String)
         case failed(stage: String, retryable: Bool, message: String)
     }
 
@@ -24,6 +30,10 @@ final class LaunchProviderController: ObservableObject {
     @Published private(set) var installLogLines: [String] = []
     @Published private(set) var installProgress: CLIInstallRunner.InstallProgress?
     @Published private(set) var installStartedAt: Date?
+    /// The model download's total size as the installer printed it (#2801
+    /// step 6). With serve-first this is the starting model; nil when the
+    /// installer printed no size (for example, the model was already here).
+    @Published private(set) var startingModelDownloadBytes: Double?
     @Published var referralInput = ""
     @Published private(set) var referralInputAvailable = false
     @Published private(set) var referralAvailabilityChecked = false
@@ -33,6 +43,9 @@ final class LaunchProviderController: ObservableObject {
     private let replacementConfirmed: Bool
     private let repairExistingInstall: Bool
     private let dependencies: Dependencies
+    /// Set once this setup has asked for the login item, so a passive attach
+    /// registers it at Live and a user-started setup is not asked twice.
+    private var loginItemRegisteredForSetup = false
 
     struct Dependencies {
         var localInstallSucceeded: @MainActor () async -> Bool
@@ -54,6 +67,10 @@ final class LaunchProviderController: ObservableObject {
         var waitBeforeImportRetry: @MainActor () async throws -> Void
         /// The model the running provider reports as loaded, if any (#2801).
         var loadedModel: @MainActor () -> String? = { nil }
+        /// #2801: one request to the loaded model on this Mac.
+        var testLoadedModel: @MainActor () async -> ModelSelfTest.Outcome = { .passed }
+        /// The attached provider holds buyer serving on battery.
+        var batteryHeld: @MainActor () -> Bool = { false }
         var runLocalOnlySetup: @MainActor (
             String,
             @escaping @Sendable @MainActor (String) -> Void
@@ -109,7 +126,14 @@ final class LaunchProviderController: ObservableObject {
                           snapshot.currentModelLoaded != false,
                           let model = snapshot.currentModelID, !model.isEmpty else { return nil }
                     return model
-                }
+                },
+                testLoadedModel: {
+                    await ModelSelfTest.run(
+                        port: ProviderConfig.readDirectInferencePort(),
+                        transport: LocalChatTransport()
+                    )
+                },
+                batteryHeld: { agent?.snapshot.batteryHold ?? false }
             )
         }
     }
@@ -210,6 +234,11 @@ final class LaunchProviderController: ObservableObject {
             await launchLocalOnly(model: model)
             return
         }
+        if failedStage == "selfTest" {
+            // The install and attach already succeeded: test the model again.
+            await finalizeInstall()
+            return
+        }
         await launch()
     }
 
@@ -270,7 +299,9 @@ final class LaunchProviderController: ObservableObject {
             return
         }
         guard await dependencies.localInstallSucceeded() else { return }
-        await finalizeExistingInstall(logLine: "Background provider is already running locally.")
+        // Opening the window is not a request to set up: register the login
+        // item only once this finds the provider live.
+        await finalizeExistingInstall(logLine: "Background provider is already running locally.", userStarted: false)
     }
 
     private func launchViaCLIInstall(
@@ -283,6 +314,7 @@ final class LaunchProviderController: ObservableObject {
         do {
             stage = .runningCLIInstall
             installLogLines = []
+            await registerLoginItemAtInstallStart()
             if ProviderConfig.readLocalOnly() {
                 try? await ProviderConfig.clearLocalOnlyFlagViaControlSocketOrLocal()
             }
@@ -322,9 +354,12 @@ final class LaunchProviderController: ObservableObject {
         }
     }
 
-    private func finalizeExistingInstall(logLine: String) async {
+    private func finalizeExistingInstall(logLine: String, userStarted: Bool = true) async {
         installLogLines = [logLine]
         guard !Task.isCancelled else { return }
+        if userStarted {
+            await registerLoginItemAtInstallStart()
+        }
         if await dependencies.appIdentityConfigured() {
             await finalizeInstall()
             return
@@ -375,11 +410,46 @@ final class LaunchProviderController: ObservableObject {
                     ?? ProviderLogDiagnostics.timeoutMessage(logHint: ProviderLogDiagnostics.logHint())
                 throw launchdMonitorUnavailableError(message: message)
             }
-            try await dependencies.registerLoginItem()
             let model = dependencies.loadedModel() ?? dependencies.readConfigModel() ?? "installed"
-            stage = .live(model: model, tier: .provisional)
+            stage = .testingModel(model: model)
+            switch await dependencies.testLoadedModel() {
+            case .passed:
+                break
+            case .providerOutdated:
+                // An older provider cannot take a local test request; it goes
+                // live as before step 6 and Malibu offers the update.
+                installLogLines.append(OnboardingCopy.selfTestSkippedOutdated)
+            case let .failed(reason):
+                stage = .failed(
+                    stage: "selfTest",
+                    retryable: true,
+                    message: OnboardingCopy.selfTestFailed(model: model, reason: LogTailBuffer.redacted(reason))
+                )
+                return
+            }
+            if !loginItemRegisteredForSetup {
+                await registerLoginItemAtInstallStart()
+            }
+            if dependencies.batteryHeld() {
+                stage = .pausedOnBattery(model: dependencies.loadedModel() ?? model)
+                return
+            }
+            stage = .live(model: dependencies.loadedModel() ?? model, tier: .provisional)
         } catch {
             stage = .failed(stage: "cliInstall", retryable: true, message: error.localizedDescription)
+        }
+    }
+
+    /// #2801: register the login item when setup starts, so Malibu reopens
+    /// and keeps watching the provider if the Mac restarts mid-install. A
+    /// refusal (for example, Login Items turned off for Malibu) does not
+    /// block setup; it is noted in the install log.
+    private func registerLoginItemAtInstallStart() async {
+        loginItemRegisteredForSetup = true
+        do {
+            try await dependencies.registerLoginItem()
+        } catch {
+            installLogLines.append(OnboardingCopy.loginItemNotAdded(LogTailBuffer.redacted(error.localizedDescription)))
         }
     }
 
@@ -451,7 +521,7 @@ final class LaunchProviderController: ObservableObject {
             if Task.isCancelled {
                 return false
             }
-            if await InstalledProviderMonitor.isHealthy(port: port) {
+            if await InstalledProviderMonitor.isHealthyOrHeldOnBattery(port: port) {
                 return true
             }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -513,6 +583,7 @@ final class LaunchProviderController: ObservableObject {
     private func beginInstallProgressWatch() {
         installStartedAt = Date()
         installProgress = .starting
+        startingModelDownloadBytes = nil
         installProgressTask?.cancel()
         installProgressTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -524,6 +595,13 @@ final class LaunchProviderController: ObservableObject {
                 let next = await CLIInstallRunner.ActivityMonitor.snapshot(logLines: logLines)
                 guard !Task.isCancelled else { return }
                 self.installProgress = next
+                // Read the size from the log in every stage: with serve-first
+                // the model downloads while the progress shows the benchmark.
+                if let total = next.downloadTotalBytes
+                    ?? CLIInstallRunner.ActivityMonitor.parseDownloadBytes(from: logLines)?.total,
+                   total > 0 {
+                    self.startingModelDownloadBytes = total
+                }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }

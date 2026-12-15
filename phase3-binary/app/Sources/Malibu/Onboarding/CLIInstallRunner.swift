@@ -361,6 +361,27 @@ enum CLIInstallRunner {
         var stage: Stage
         var detail: String
         var downloadFraction: Double?
+        /// Bytes done and total while the model downloads, when the installer
+        /// prints them (#2801). Nil otherwise: never estimated.
+        var downloadedBytes: Double? = nil
+        var downloadTotalBytes: Double? = nil
+
+        /// The one progress line onboarding shows (#2801): GB done and total
+        /// during the model download, the active stage after it.
+        var progressLine: String {
+            if stage == .downloadingModel {
+                if let done = downloadedBytes, let total = downloadTotalBytes, total > 0 {
+                    return "Downloading model: \(Self.gb(done)) of \(Self.gb(total)) GB"
+                }
+                if let percentLabel { return "Downloading model: \(percentLabel)" }
+                return "Downloading model…"
+            }
+            return "\(stage.title): \(detail)"
+        }
+
+        private static func gb(_ bytes: Double) -> String {
+            (bytes / 1_073_741_824).formatted(.number.precision(.fractionLength(1)))
+        }
 
         var overallFraction: Double {
             if stage == .downloadingModel {
@@ -425,7 +446,7 @@ enum CLIInstallRunner {
             if processLines.contains(where: { $0.contains("autotune --recommend") }) {
                 return InstallProgress(
                     stage: .autotune,
-                    detail: "Checking which model fits this Mac — often 10–30 minutes on first run.",
+                    detail: "Checking which model fits this Mac.",
                     downloadFraction: nil
                 )
             }
@@ -439,10 +460,13 @@ enum CLIInstallRunner {
             }
             if looksLikeModelDownload {
                 if let downloadFraction {
+                    let bytes = parseDownloadBytes(from: combined)
                     return InstallProgress(
                         stage: .downloadingModel,
-                        detail: "Downloading model weights — \(Int((downloadFraction * 100).rounded()))%",
-                        downloadFraction: downloadFraction
+                        detail: "Downloading model weights: \(Int((downloadFraction * 100).rounded()))%",
+                        downloadFraction: downloadFraction,
+                        downloadedBytes: bytes?.done,
+                        downloadTotalBytes: bytes?.total
                     )
                 }
                 return InstallProgress(
@@ -506,6 +530,29 @@ enum CLIInstallRunner {
                     guard to > 0 else { continue }
                     return min(1, from / to)
                 }
+            }
+            return nil
+        }
+
+        /// Bytes done and total from the newest "3.2GB/4.6GB" style line.
+        static func parseDownloadBytes(from lines: [String]) -> (done: Double, total: Double)? {
+            let bytes = try! NSRegularExpression(
+                pattern: #"(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)\s*/\s*(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)"#,
+                options: .caseInsensitive
+            )
+            for line in lines.reversed() {
+                let range = NSRange(line.startIndex..., in: line)
+                guard let match = bytes.firstMatch(in: line, range: range),
+                      let n1Range = Range(match.range(at: 1), in: line),
+                      let u1Range = Range(match.range(at: 2), in: line),
+                      let n2Range = Range(match.range(at: 3), in: line),
+                      let u2Range = Range(match.range(at: 4), in: line),
+                      let n1 = Double(line[n1Range]),
+                      let n2 = Double(line[n2Range]) else { continue }
+                let done = n1 * byteUnitMultiplier(String(line[u1Range]))
+                let total = n2 * byteUnitMultiplier(String(line[u2Range]))
+                guard total > 0, done >= 0 else { continue }
+                return (min(done, total), total)
             }
             return nil
         }

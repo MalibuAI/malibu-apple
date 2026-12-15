@@ -245,6 +245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ) { [weak self] in
                 self?.onboardingWindow?.close()
                 self?.onboardingWindow = nil
+                // #2801: "Open Malibu" opens the window, on Earn for a Mac
+                // that earns and on Chat for local-only.
+                self?.presentDashboard(section: MalibuNavigation.launchSection(
+                    isProviderInstall: ProviderConfig.readProviderID() != nil,
+                    isLocalOnly: ProviderConfig.readLocalOnly()
+                ))
             }
         }
         if let onboardingWindow {

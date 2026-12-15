@@ -798,13 +798,14 @@ private struct ChatStreamingTrait: ViewModifier {
     }
 }
 
-/// Serving/idle/paused transitions do not change local model identity. In
-/// particular, beginning inference must never cancel its own conversation.
+/// Restarts Chat's polling when the provider or window visibility changes (#2801).
 private struct ChatPollKey: Equatable {
     let identity: ChatProviderIdentity
     let windowVisible: Bool
 }
 
+/// Serving/idle/paused transitions do not change local model identity. In
+/// particular, beginning inference must never cancel its own conversation.
 struct ChatProviderIdentity: Equatable {
     let model: String?
     let loaded: Bool

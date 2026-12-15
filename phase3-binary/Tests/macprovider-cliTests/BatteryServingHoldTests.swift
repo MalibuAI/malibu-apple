@@ -76,6 +76,31 @@ final class BatteryServingHoldTests: XCTestCase {
         XCTAssertEqual(fixture.calls.values, ["hold", "release"])
     }
 
+    func testATickDuringASlowReleaseIsSkippedSoStateCannotDiverge() async {
+        let gate = Gate()
+        let calls = Calls()
+        let monitor = BatteryServingHold(
+            powerSource: ScriptedPowerSource([.battery, .external, .battery, .battery]),
+            target: BatteryServingHold.Target(
+                hold: { calls.append("hold"); return .accepted },
+                release: { calls.append("release"); await gate.wait() }
+            ),
+            tickSeconds: 3600,
+            log: { _ in }
+        )
+        await monitor.start()
+        await monitor.stop()
+        let releasing = Task { await monitor.tickForTest() } // external: release blocks
+        while calls.values.count < 2 { await Task.yield() }
+        await monitor.tickForTest() // overlaps the release: skipped, no read taken
+        await monitor.tickForTest() // overlaps the release: skipped, no read taken
+        XCTAssertEqual(calls.values, ["hold", "release"])
+        await gate.open()
+        await releasing.value
+        let held = await monitor.isHeldForTest()
+        XCTAssertFalse(held)
+    }
+
     func testPauseOnBatteryDefaultsOnAndReadsYamlAndEnvironment() throws {
         let defaults = try ConfigLoader.load(
             cli: CLIOverrides(), environment: [:],
@@ -143,6 +168,20 @@ final class BatteryServingHoldTests: XCTestCase {
             func next() -> ProviderControlCommandResult {
                 lock.withLock { remaining.isEmpty ? .accepted : remaining.removeFirst() }
             }
+        }
+    }
+
+    private actor Gate {
+        private var opened = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        func wait() async {
+            if opened { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        func open() {
+            opened = true
+            waiters.forEach { $0.resume() }
+            waiters = []
         }
     }
 

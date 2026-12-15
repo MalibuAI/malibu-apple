@@ -726,6 +726,45 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(exiting, .rejected("shutting_down"))
     }
 
+    func testAFailedOperatorPauseUnderABatteryHoldKeepsTheFence() async throws {
+        let recorder = CoordinatorFrameRecorder()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 2)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: recorder, drainTimeoutSeconds: 1,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        // Buyer work in flight keeps both drains open past the pause's timeout.
+        let inFlightCandidate = await status.beginRequestIfAccepting(requestID: "in-flight")
+        let inFlight = try XCTUnwrap(inFlightCandidate)
+        let held = await client.holdForBattery()
+        XCTAssertEqual(held, .accepted)
+        let paused = await client.pauseByOperator()
+        XCTAssertEqual(paused, .rejected("drain_timeout"))
+
+        let snapshot = await status.snapshot()
+        XCTAssertNotEqual(snapshot.status, .ready)
+        XCTAssertNotEqual(snapshot.status, .busy)
+        let fence = await status.operatorPauseFence
+        XCTAssertTrue(fence, "a failed pause must not lower the battery fence")
+        let refused = await status.beginRequestIfAccepting(requestID: "new-buyer")
+        XCTAssertNil(refused)
+        let states = await recorder.frames.compactMap { frame -> String? in
+            guard frame["type"] as? String == "state_update" else { return nil }
+            return frame["state"] as? String
+        }
+        XCTAssertFalse(states.contains("ready"), "no ready may reach the wire: \(states)")
+
+        await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
+        await client.waitForBatteryDrainForTest()
+        let drained = await status.snapshot()
+        XCTAssertEqual(drained.status, .unavailable)
+    }
+
     func testBatteryHoldAndOperatorPauseNeverLiftEachOther() async throws {
         let status = ProviderStatus(
             modelID: "model-a", modelLoaded: true,

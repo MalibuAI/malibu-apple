@@ -30,6 +30,9 @@ actor BatteryServingHold {
     private var consecutiveBatteryReads = 0
     private var consecutiveUnknownReads = 0
     private var backoffTicksRemaining = 0
+    /// One read at a time: a tick that finds another in flight (suspended in
+    /// hold or release) is skipped, so `held` always matches the client.
+    private var ticking = false
     private var held = false
     private var task: Task<Void, Never>?
 
@@ -71,6 +74,9 @@ actor BatteryServingHold {
     func tickForTest() async { await tick(bootRead: false) }
 
     private func tick(bootRead: Bool) async {
+        guard !ticking else { return }
+        ticking = true
+        defer { ticking = false }
         let state = powerSource.currentPowerSourceState()
         if state != .unknown { consecutiveUnknownReads = 0 }
         switch state {

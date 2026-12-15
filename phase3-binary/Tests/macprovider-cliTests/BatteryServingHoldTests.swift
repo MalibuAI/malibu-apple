@@ -76,6 +76,20 @@ final class BatteryServingHoldTests: XCTestCase {
         XCTAssertEqual(fixture.calls.values, ["hold", "release"])
     }
 
+    func testARefusedReleaseKeepsTheMonitorHeldAndRetries() async {
+        // The client refuses a release only while it is stopping.
+        let fixture = Fixture(reads: [.battery, .external, .external], releaseResults: [false, true])
+        await fixture.monitor.start()
+        await fixture.monitor.stop()
+        await fixture.monitor.tickForTest()
+        let stillHeld = await fixture.monitor.isHeldForTest()
+        XCTAssertTrue(stillHeld, "a refused release must not mark the monitor released")
+        await fixture.monitor.tickForTest()
+        let released = await fixture.monitor.isHeldForTest()
+        XCTAssertFalse(released)
+        XCTAssertEqual(fixture.calls.values, ["hold", "release", "release"])
+    }
+
     func testATickDuringASlowReleaseIsSkippedSoStateCannotDiverge() async {
         let gate = Gate()
         let calls = Calls()
@@ -83,7 +97,7 @@ final class BatteryServingHoldTests: XCTestCase {
             powerSource: ScriptedPowerSource([.battery, .external, .battery, .battery]),
             target: BatteryServingHold.Target(
                 hold: { calls.append("hold"); return .accepted },
-                release: { calls.append("release"); await gate.wait() }
+                release: { calls.append("release"); await gate.wait(); return true }
             ),
             tickSeconds: 3600,
             log: { _ in }
@@ -140,14 +154,19 @@ final class BatteryServingHoldTests: XCTestCase {
         let calls = Calls()
         let monitor: BatteryServingHold
 
-        init(reads: [PowerSourceState], holdResults: [ProviderControlCommandResult] = []) {
+        init(
+            reads: [PowerSourceState],
+            holdResults: [ProviderControlCommandResult] = [],
+            releaseResults: [Bool] = []
+        ) {
             let calls = calls
             let results = Calls.Results(holdResults)
+            let releases = Calls.Releases(releaseResults)
             monitor = BatteryServingHold(
                 powerSource: ScriptedPowerSource(reads),
                 target: BatteryServingHold.Target(
                     hold: { calls.append("hold"); return results.next() },
-                    release: { calls.append("release") }
+                    release: { calls.append("release"); return releases.next() }
                 ),
                 tickSeconds: 3600,
                 log: { _ in }
@@ -167,6 +186,15 @@ final class BatteryServingHoldTests: XCTestCase {
             init(_ results: [ProviderControlCommandResult]) { remaining = results }
             func next() -> ProviderControlCommandResult {
                 lock.withLock { remaining.isEmpty ? .accepted : remaining.removeFirst() }
+            }
+        }
+
+        final class Releases: @unchecked Sendable {
+            private let lock = NSLock()
+            private var remaining: [Bool]
+            init(_ results: [Bool]) { remaining = results }
+            func next() -> Bool {
+                lock.withLock { remaining.isEmpty ? true : remaining.removeFirst() }
             }
         }
     }

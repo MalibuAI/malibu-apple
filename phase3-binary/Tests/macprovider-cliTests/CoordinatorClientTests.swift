@@ -848,6 +848,29 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertTrue(fence)
     }
 
+    func testBatteryHoldIsRefusedWhileAnUpdateIsInFlight() async throws {
+        let recorder = CoordinatorFrameRecorder()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: recorder,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        await client.setCoordinatorRecommendationInFlightForTest("9.9.9")
+        let refused = await client.holdForBattery()
+        XCTAssertEqual(refused, .rejected("autoupdate_pending"))
+        let fence = await status.operatorPauseFence
+        XCTAssertFalse(fence)
+
+        await client.setCoordinatorRecommendationInFlightForTest(nil)
+        let held = await client.holdForBattery()
+        XCTAssertEqual(held, .accepted)
+    }
+
     func testBatteryHoldAndOperatorPauseNeverLiftEachOther() async throws {
         let status = ProviderStatus(
             modelID: "model-a", modelLoaded: true,

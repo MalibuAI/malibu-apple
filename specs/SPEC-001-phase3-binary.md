@@ -2964,8 +2964,10 @@ engine path:
    operator pause) MUST reject new local work with the same 503
    `provider_paused` a buyer gets.
    A battery hold (#2801, `pause_on_battery`) uses the same fence: it is set
-   before the drain, the drain waits for network work with no timeout and
-   leaves local work running, and the model is not released for it.
+   before the drain, and the drain waits for network work with no timeout.
+   Local work already admitted keeps running; like any draining provider, it
+   rejects new local work until the drain ends, then admits it while held.
+   The model is not released for it.
    A coordinator-initiated drain leaves admitted local work running. A runtime
    (warm-swap) drain preempts admitted local work. Process-exit
    and update drains MUST preempt admitted local work, settle queued local

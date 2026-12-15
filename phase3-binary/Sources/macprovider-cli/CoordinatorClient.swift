@@ -7634,14 +7634,17 @@ actor CoordinatorClient {
 
     /// Ends a battery hold. Under an operator pause the fence stays; otherwise
     /// serving reopens through the same re-registration as an operator resume.
-    func releaseBatteryHold() async {
-        guard batteryHold, !stopped, !signalShutdownStarted else { return }
+    /// Returns false only while the client is stopping (it still holds then).
+    @discardableResult
+    func releaseBatteryHold() async -> Bool {
+        guard batteryHold else { return true }
+        guard !stopped, !signalShutdownStarted else { return false }
         batteryHold = false
         batteryDraining = false
         batteryDrainTask?.cancel()
         batteryDrainTask = nil
         await providerStatus.setBatteryHold(false)
-        guard !operatorPaused else { return }
+        guard !operatorPaused else { return true }
         await providerStatus.setOperatorPauseFence(false)
         setSleepAssertionDesired(true)
         // An operator pause still draining owns the state: it fences on
@@ -7649,18 +7652,19 @@ actor CoordinatorClient {
         // through a fresh registration since the coordinator saw the hold.
         if operatorPauseInProgress {
             reregisterIfOperatorPauseFails = true
-            return
+            return true
         }
         await setLocalReady(reason: "power_restored")
         do {
             try await sendStateUpdate(state: nil, reason: "power_restored")
         } catch {
             webSocket?.cancel(with: .goingAway, reason: nil)
-            return
+            return true
         }
-        guard coordinatorSessionAccepted else { return }
+        guard coordinatorSessionAccepted else { return true }
         // The coordinator refuses unavailable -> ready; re-register instead.
         closeWebSocketAfterKeepaliveFailure()
+        return true
     }
 
     func resumeByOperator() async -> ProviderControlCommandResult {

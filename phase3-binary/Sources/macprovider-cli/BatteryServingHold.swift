@@ -14,7 +14,8 @@ import Foundation
 actor BatteryServingHold {
     struct Target: Sendable {
         let hold: @Sendable () async -> ProviderControlCommandResult
-        let release: @Sendable () async -> Void
+        /// True once the client no longer holds; false while it is stopping.
+        let release: @Sendable () async -> Bool
     }
 
     static let defaultTickSeconds: Double = 10
@@ -111,8 +112,13 @@ actor BatteryServingHold {
 
     private func releaseIfHeld(reason: String) async {
         guard held else { return }
+        // Only a confirmed release clears `held`, so the monitor never
+        // believes the client released while it still holds.
+        guard await target.release() else {
+            log(["event": "battery_hold", "state": "release_refused", "reason": reason])
+            return
+        }
         held = false
-        await target.release()
         log(["event": "battery_hold", "state": "released", "reason": reason])
     }
 }

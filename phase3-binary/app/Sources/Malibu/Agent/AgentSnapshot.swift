@@ -1406,6 +1406,14 @@ enum AgentSnapshotPresenter {
     }
 
     static func publicStatus(_ s: AgentSnapshot) -> PublicStatus {
+        // #2801: before the first status read nothing below is known yet.
+        if isAwaitingFirstStatus(s), !s.providerSoftwareRepairInProgress, s.diagnosticFindings.isEmpty {
+            return PublicStatus(
+                title: checkingLabel,
+                detail: "Malibu is reading this Mac's provider status.",
+                safeNextAction: "Keep Malibu open for a moment."
+            )
+        }
         // A still-serving (or paused) CLI must keep earnings/traffic/USDC and
         // the ready/paused truth. HOME-ACL repair is a software update, not a
         // stop — including while auto-repair is running.
@@ -1696,7 +1704,9 @@ enum AgentSnapshotPresenter {
 
     static func short(_ s: AgentSnapshot, at now: Date = Date()) -> String {
         switch s.state {
-        case .idle: return s.lifecycleState == "uninstalled" ? "Uninstalled" : "Stopped"
+        case .idle:
+            if isAwaitingFirstStatus(s) { return "Checking" }
+            return s.lifecycleState == "uninstalled" ? "Uninstalled" : "Stopped"
         case .starting: return "Starting"
         case .serving:
             guard isNetworkReady(s, at: now) else { return "Connected" }
@@ -1743,7 +1753,9 @@ enum AgentSnapshotPresenter {
             return publicStatus(s).title
         }
         switch s.state {
-        case .idle:         return authoritativeLifecycleLabel(s) ?? "Provider stopped"
+        case .idle:
+            if isAwaitingFirstStatus(s) { return checkingLabel }
+            return authoritativeLifecycleLabel(s) ?? "Provider stopped"
         case .starting:     return authoritativeLifecycleLabel(s) ?? "Starting provider…"
         case .serving:
             if isNetworkReady(s) {

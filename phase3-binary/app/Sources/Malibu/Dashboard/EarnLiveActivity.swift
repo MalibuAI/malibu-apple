@@ -307,7 +307,7 @@ enum EarnLivePresentation {
             } else {
                 detail = "No requests since Malibu opened."
             }
-            return Strip(phase: phase, headline: "Idle · waiting for buyers", detail: detail)
+            return Strip(phase: phase, headline: "Ready · waiting for buyers", detail: detail)
         case .paused:
             return Strip(phase: phase, headline: "Paused · not taking buyer requests", detail: "Resume to serve buyers again.")
         case .notServing:
@@ -321,6 +321,24 @@ enum EarnLivePresentation {
                 detail: "The provider on this Mac is not answering. Earnings below stay recorded."
             )
         }
+    }
+
+    /// GPU, output speed and requests today, always on screen (#2801). Only
+    /// values the provider reported appear: no invented zeros.
+    static func liveMetrics(_ s: AgentSnapshot, activity: EarnLiveActivity, now: Date = Date()) -> [String] {
+        guard s.state == .serving || s.state == .reconnecting else { return [] }
+        var metrics: [String] = []
+        if let gpu = s.gpuUtilizationPct, gpu.isFinite {
+            metrics.append("GPU \(Int(min(max(gpu, 0), 100).rounded()))%")
+        }
+        let tokens = activity.outputTokens(inLast: 60, now: now)
+        if tokens > 0 {
+            metrics.append("\(LocalServingStatsFormatter.tokPerSec(Double(tokens) / 60)) last minute")
+        }
+        if let requests = s.requestsServedToday {
+            metrics.append(requests == 1 ? "1 request today" : "\(requests) requests today")
+        }
+        return metrics
     }
 
     /// The Activity panel appears once this Mac serves or has served; before
@@ -424,6 +442,15 @@ struct EarnLiveStrip: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    let metrics = EarnLivePresentation.liveMetrics(agent.snapshot, activity: agent.liveActivity, now: context.date)
+                    if !metrics.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(metrics, id: \.self) { MetricChip(text: $0, tone: .neutral) }
+                        }
+                        .monospacedDigit()
+                        .padding(.top, 4)
+                        .accessibilityIdentifier("malibu.earn.live.metrics")
                     }
                 }
                 .accessibilityElement(children: .combine)

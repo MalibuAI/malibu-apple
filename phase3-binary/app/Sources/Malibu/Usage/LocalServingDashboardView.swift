@@ -9,6 +9,7 @@ struct LocalServingDashboardView: View {
     let agent: MalibuAgent?
     let models: ModelManagementStore
     @State private var copiedModelID: String?
+    @Environment(\.malibuWindowVisible) private var windowVisible
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -17,7 +18,9 @@ struct LocalServingDashboardView: View {
             usageHistorySection
             heatmapSection
         }
-        .task(id: "\(store.windowDays)-\(store.selectedModel)-\(store.scopeFilter.rawValue)") {
+        // #2801: no polling while the window is hidden.
+        .task(id: "\(store.windowDays)-\(store.selectedModel)-\(store.scopeFilter.rawValue)-\(windowVisible)") {
+            guard windowVisible else { return }
             await store.refresh()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)

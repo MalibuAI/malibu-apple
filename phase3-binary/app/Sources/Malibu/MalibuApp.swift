@@ -38,6 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dashboardWindow: NSWindow?
     private let navigation = MalibuNavigation(
         persistedValue: UserDefaults.standard.string(forKey: MalibuNavigation.lastSectionDefaultsKey),
+        defaultSection: MalibuNavigation.launchSection(
+            isProviderInstall: ProviderConfig.readProviderID() != nil,
+            isLocalOnly: ProviderConfig.readLocalOnly()
+        ),
         persistSelection: { UserDefaults.standard.set($0.rawValue, forKey: MalibuNavigation.lastSectionDefaultsKey) }
     )
     private let preferences = AppPreferences.shared

@@ -655,6 +655,27 @@ final class LaunchProviderControllerTests: XCTestCase {
         XCTAssertEqual(milestones, [.installStarted, .modelLoaded])
     }
 
+    /// A fresh setup that fails after the provider was configured is retried
+    /// through the incumbent path; it is still the same measured setup.
+    func testARetryAfterAPartialFreshInstallIsStillMeasured() async {
+        let harness = Harness()
+        harness.attachHealthy = false
+        var dependencies = harness.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+        guard case .failed = controller.stage else { return XCTFail("attach must fail first") }
+
+        harness.attachHealthy = true
+        harness.restartSafeIncumbentPresent = true
+        await controller.retry()
+
+        XCTAssertEqual(milestones, [.installStarted, .installStarted, .modelLoaded, .selfTestPassed])
+    }
+
     /// Restarting a provider already on this Mac, or attaching to a running
     /// one, is not a new provider: nothing is measured.
     func testAnExistingProviderIsNotMeasured() async {
@@ -673,6 +694,17 @@ final class LaunchProviderControllerTests: XCTestCase {
         var attachDependencies = attach.dependencies()
         attachDependencies.recordMilestone = { milestones.append($0) }
         await LaunchProviderController(dependencies: attachDependencies).refreshFromExistingInstall()
+
+        // An uninstall keeps the provider identity and the installer reuses
+        // it with its earnings: not a new provider either.
+        let reinstall = Harness()
+        var reinstallDependencies = reinstall.dependencies()
+        reinstallDependencies.recordMilestone = { milestones.append($0) }
+        reinstallDependencies.providerIdentityConfigured = { true }
+        let reinstalled = LaunchProviderController(dependencies: reinstallDependencies)
+        reinstalled.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+        await reinstalled.launch()
+        XCTAssertEqual(reinstall.cliInstallRuns, 1)
 
         XCTAssertEqual(milestones, [])
     }

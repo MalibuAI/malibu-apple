@@ -63,14 +63,25 @@ final class OnboardingTimelineTests: XCTestCase {
         XCTAssertEqual(timeline.seconds(to: .firstCentEarned), 240)
     }
 
+    /// A reused provider identity reports its old earnings at once; the cent
+    /// waits for a paid job after the load.
+    func testOldEarningsWithoutANewPaidJobAreNotTheFirstCent() {
+        var timeline = started()
+        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: 3.5, lastPaidJobAt: start.addingTimeInterval(-86_400), at: start.addingTimeInterval(95)))
+        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: 3.5, lastPaidJobAt: nil, at: start.addingTimeInterval(100)))
+        XCTAssertNil(timeline.firstCentEarnedAt)
+        XCTAssertTrue(timeline.recordEarnings(lifetimeUSDC: 3.51, lastPaidJobAt: start.addingTimeInterval(300), at: start.addingTimeInterval(310)))
+        XCTAssertEqual(timeline.seconds(to: .firstCentEarned), 310)
+    }
+
     func testEarningsBeforeTheModelLoadedOrInvalidAreIgnored() {
         var timeline = OnboardingTimeline()
         _ = timeline.recordInstallStart(at: start)
         // Still attached to another provider during the install.
         XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: 3.5, lastPaidJobAt: start, at: start))
         _ = timeline.recordModelLoaded(at: start.addingTimeInterval(90))
-        // A paid job before the load is not this provider's first.
-        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: 0, lastPaidJobAt: start, at: start.addingTimeInterval(95)))
+        // A paid job before setup started is not this provider's.
+        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: 0, lastPaidJobAt: start.addingTimeInterval(-10), at: start.addingTimeInterval(95)))
         XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: .nan, lastPaidJobAt: nil, at: start))
         XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: -1, lastPaidJobAt: nil, at: start))
         XCTAssertNil(timeline.firstPaidRequestAt)

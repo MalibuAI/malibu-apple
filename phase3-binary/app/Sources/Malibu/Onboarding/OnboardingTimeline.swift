@@ -19,7 +19,8 @@ struct OnboardingTimeline: Codable, Equatable {
 
     var schema: String = OnboardingTimeline.schema
     /// The setup window first appeared: the closest local point to the
-    /// app's download that the app can see.
+    /// app's download that the app can see. On a Mac that used Malibu before
+    /// setting up a provider this is much earlier than the setup.
     var appFirstOpenedAt: Date?
     /// The first fresh provider install started.
     var installStartedAt: Date?
@@ -30,12 +31,15 @@ struct OnboardingTimeline: Codable, Equatable {
     /// The local model test passed (step 6). Local and unbilled: a ready
     /// signal, not a network request.
     var selfTestPassedAt: Date?
-    /// The first paid job after the model loaded, as the earnings service
-    /// timestamps it (server clock).
+    /// The newest paid job at the first earnings read that shows one after
+    /// setup started, as the earnings service timestamps it (server
+    /// clock): the first paid job happened at or before this time.
     var firstPaidRequestAt: Date?
-    /// The app first saw lifetime earnings of at least $0.01. A new
-    /// provider has no earnings record until its first paid job, so this is
-    /// the first earnings read after that job (it lags by the read interval).
+    /// The app first saw lifetime earnings of at least $0.01, after a paid
+    /// job since the load. A new provider has no earnings record until its
+    /// first paid job, so this is the first earnings read after that job (it
+    /// lags by the read interval). A provider that reports no paid-job time
+    /// never records it.
     var firstCentEarnedAt: Date?
 
     enum Milestone: String, CaseIterable {
@@ -98,14 +102,21 @@ struct OnboardingTimeline: Codable, Equatable {
     /// loaded are ignored: during an install Malibu may still read another
     /// provider.
     mutating func recordEarnings(lifetimeUSDC: Double, lastPaidJobAt: Date?, at now: Date) -> Bool {
-        guard let modelLoadedAt, !isComplete, lifetimeUSDC.isFinite, lifetimeUSDC >= 0 else { return false }
+        guard modelLoadedAt != nil, let installStartedAt, !isComplete,
+              lifetimeUSDC.isFinite, lifetimeUSDC >= 0 else { return false }
         var changed = false
-        if firstPaidRequestAt == nil, let lastPaidJobAt, lastPaidJobAt >= modelLoadedAt {
+        // Compared with the setup start, not the load: a fresh provider has
+        // no earlier jobs, the server time has whole seconds only, and with
+        // serve-first it can be paid before Malibu sees the model loaded.
+        if firstPaidRequestAt == nil, let lastPaidJobAt, lastPaidJobAt >= installStartedAt {
             firstPaidRequestAt = lastPaidJobAt
             changed = true
         }
+        // The cent counts only once a paid job after the load was seen, so a
+        // provider identity that earned before cannot complete it at once.
         // Whole micro-USDC, so 0.01 is not missed by float error.
-        if (lifetimeUSDC * 1_000_000).rounded() >= (Self.firstEarningUSDC * 1_000_000).rounded() {
+        if firstPaidRequestAt != nil,
+           (lifetimeUSDC * 1_000_000).rounded() >= (Self.firstEarningUSDC * 1_000_000).rounded() {
             firstCentEarnedAt = now
             changed = true
         }

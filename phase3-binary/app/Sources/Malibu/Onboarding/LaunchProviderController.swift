@@ -79,6 +79,9 @@ final class LaunchProviderController: ObservableObject {
         var batteryHeld: @MainActor () -> Bool = { false }
         /// #2801 KPI: records one setup milestone in the local timeline.
         var recordMilestone: @MainActor (SetupMilestone) -> Void = { _ in }
+        /// A provider identity is already configured on this Mac: an
+        /// uninstall keeps it and the installer reuses it, with its earnings.
+        var providerIdentityConfigured: @MainActor () -> Bool = { false }
         var runLocalOnlySetup: @MainActor (
             String,
             @escaping @Sendable @MainActor (String) -> Void
@@ -149,7 +152,8 @@ final class LaunchProviderController: ObservableObject {
                     case .modelLoaded: store.recordModelLoaded()
                     case .selfTestPassed: store.recordSelfTestPassed()
                     }
-                }
+                },
+                providerIdentityConfigured: { ProviderConfig.readProviderID() != nil }
             )
         }
     }
@@ -212,7 +216,7 @@ final class LaunchProviderController: ObservableObject {
             await launchViaCLIInstall(
                 referralCode: referralCode,
                 replacingIncumbentProvider: false,
-                freshSetup: true
+                freshSetup: !dependencies.providerIdentityConfigured()
             )
             return
         }
@@ -344,9 +348,11 @@ final class LaunchProviderController: ObservableObject {
             stage = .runningCLIInstall
             installLogLines = []
             // Only a fresh setup (no provider configured on this Mac) is
-            // measured; this run's later milestones follow from it.
-            measuringFreshSetup = freshSetup
-            if freshSetup {
+            // measured. Once started it stays measured for this window: a
+            // retry after a partial install finds the new provider configured
+            // and takes the incumbent path, but it is the same setup.
+            measuringFreshSetup = measuringFreshSetup || freshSetup
+            if measuringFreshSetup && !repairExistingInstall {
                 dependencies.recordMilestone(.installStarted)
             }
             await registerLoginItemAtInstallStart()

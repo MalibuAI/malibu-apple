@@ -16,7 +16,10 @@ assertion. The first external
 power read clears the hold and re-registers, as an operator resume does. An
 unknown power source changes nothing, but three unknown reads in a row end a
 hold. A refused hold (operator pause still draining, update in flight or
-pending commit, process exiting) is retried after five ticks. No update starts while
+pending commit, process exiting) is retried after five more battery reads,
+so serving on battery after a refusal lasts about a minute past the cause.
+While a hold still drains, every reset of the held state reports `draining`,
+never `unavailable`, so the provider is not reported drained early. No update starts while
 held; power return re-registers and the coordinator offers it again. The hold is held in memory only: it is
 never written to the lifecycle state, so a restart starts unheld and reads the
 power source again. It never lifts an operator pause, and an operator resume

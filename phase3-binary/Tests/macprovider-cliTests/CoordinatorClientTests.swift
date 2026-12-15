@@ -747,8 +747,7 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(paused, .rejected("drain_timeout"))
 
         let snapshot = await status.snapshot()
-        XCTAssertNotEqual(snapshot.status, .ready)
-        XCTAssertNotEqual(snapshot.status, .busy)
+        XCTAssertEqual(snapshot.status, .draining, "buyer work is still in flight: not reported drained")
         let fence = await status.operatorPauseFence
         XCTAssertTrue(fence, "a failed pause must not lower the battery fence")
         let refused = await status.beginRequestIfAccepting(requestID: "new-buyer")
@@ -757,12 +756,17 @@ final class CoordinatorClientTests: XCTestCase {
             guard frame["type"] as? String == "state_update" else { return nil }
             return frame["state"] as? String
         }
-        XCTAssertFalse(states.contains("ready"), "no ready may reach the wire: \(states)")
+        XCTAssertEqual(states, ["draining", "draining", "draining"], "draining until the work ends, never ready")
 
         await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
         await client.waitForBatteryDrainForTest()
         let drained = await status.snapshot()
         XCTAssertEqual(drained.status, .unavailable)
+        let finalStates = await recorder.frames.compactMap { frame -> String? in
+            guard frame["type"] as? String == "state_update" else { return nil }
+            return frame["state"] as? String
+        }
+        XCTAssertEqual(finalStates.last, "unavailable")
     }
 
     func testBatteryHoldAndOperatorPauseNeverLiftEachOther() async throws {

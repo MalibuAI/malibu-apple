@@ -68,6 +68,15 @@ final class ProviderFirstStatusTests: XCTestCase {
         XCTAssertEqual(AgentSnapshotPresenter.statusPill(agent.snapshot).label, "Not running")
     }
 
+    func testAReportedLifecycleEndsTheWaitWithoutAStateWrite() {
+        var snapshot = AgentSnapshot.empty
+        snapshot.lifecycleState = "uninstalled"
+        XCTAssertTrue(snapshot.awaitingFirstStatus)
+        XCTAssertFalse(AgentSnapshotPresenter.isAwaitingFirstStatus(snapshot))
+        XCTAssertEqual(AgentSnapshotPresenter.short(snapshot), "Uninstalled")
+        XCTAssertNotEqual(AgentSnapshotPresenter.statusPill(snapshot).label, "Checking…")
+    }
+
     func testAnUninstalledProviderStillReadsAsUninstalled() {
         var snapshot = AgentSnapshot.empty
         snapshot.state = .idle
@@ -131,8 +140,11 @@ final class ProviderFirstStatusTests: XCTestCase {
 
         snapshot.gpuUtilizationPct = 42.4
         snapshot.requestsServedToday = 3
-        activity.observe(requestsInFlight: 1, requestsTotal: 10, outputTokensAllTime: 1_000, model: "inkling-2-mini", now: now)
-        activity.observe(requestsInFlight: 0, requestsTotal: 11, outputTokensAllTime: 1_600, model: "inkling-2-mini", now: now.addingTimeInterval(5))
+        // Output speed comes from receipts finished in the last minute.
+        let finished = Int(now.timeIntervalSince1970)
+        activity.ingest(logLines: [
+            #"{"event":"receipt_issued","model_id":"inkling-2-mini","provider_id":"p","request_id":"r1","tokens_out":600,"ttft_ms":400,"unix_ts":\#(finished)}"#,
+        ])
         XCTAssertEqual(
             EarnLivePresentation.liveMetrics(snapshot, activity: activity, now: now.addingTimeInterval(5)),
             ["GPU 42%", "10.0 tok/s last minute", "3 requests today"]
@@ -145,15 +157,16 @@ final class ProviderFirstStatusTests: XCTestCase {
         XCTAssertEqual(EarnLivePresentation.liveMetrics(.empty, activity: activity, now: now), [])
     }
 
-    func testPopoverShowsTodayOnlyWhenEarningsAreReported() {
+    func testPopoverShowsTodayOnlyWhenEarningsAreReported() throws {
         XCTAssertNil(MenuBarPresentation.earnedToday(.empty))
-        let serving = servingSnapshot()
-        if AgentSnapshotPresenter.canShowLastKnownUSDC(serving) {
-            var reported = serving
-            reported.earningsUsdcToday = 0
-            XCTAssertEqual(MenuBarPresentation.earnedToday(reported), AgentSnapshotPresenter.formatUSDC(0))
-            reported.earningsUsdcToday = 0.42
-            XCTAssertEqual(MenuBarPresentation.earnedToday(reported), AgentSnapshotPresenter.formatUSDC(0.42))
+        for today in [0.0, 0.42] {
+            let earnings = try JSONDecoder().decode(ProviderEarnings.self, from: Data("""
+            {"earnings_projection_fresh":true,"usdc_today":\(today),"usdc_week":0.5,"usdc_lifetime":1.25}
+            """.utf8))
+            var reported = servingSnapshot()
+            reported.applyProviderEarnings(earnings, providerProjectionEligible: true)
+            XCTAssertTrue(AgentSnapshotPresenter.canShowLastKnownUSDC(reported))
+            XCTAssertEqual(MenuBarPresentation.earnedToday(reported), AgentSnapshotPresenter.formatUSDC(today))
         }
     }
 

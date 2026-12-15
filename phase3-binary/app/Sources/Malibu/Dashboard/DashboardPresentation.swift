@@ -46,9 +46,10 @@ extension AgentSnapshotPresenter {
     static let checkingLabel = "Checking…"
 
     /// True until Malibu first sets a provider state. Uses the snapshot's
-    /// explicit flag, never an inference from `.idle`.
+    /// explicit flag; any reported lifecycle state also ends the wait, even
+    /// if no read has set `state` yet.
     static func isAwaitingFirstStatus(_ s: AgentSnapshot) -> Bool {
-        s.awaitingFirstStatus && s.state == .idle
+        s.awaitingFirstStatus && s.state == .idle && s.lifecycleState == nil
     }
 
     /// The one live status for every surface (#2801): menu bar, popover,

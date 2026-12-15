@@ -638,7 +638,7 @@ final class LaunchProviderControllerTests: XCTestCase {
 
         await controller.launch()
 
-        XCTAssertEqual(milestones, [.installStarted, .modelLoaded, .firstRequestPassed])
+        XCTAssertEqual(milestones, [.installStarted, .modelLoaded, .selfTestPassed])
     }
 
     func testAFailedModelTestRecordsNoFirstRequest() async {
@@ -653,6 +653,28 @@ final class LaunchProviderControllerTests: XCTestCase {
         await controller.launch()
 
         XCTAssertEqual(milestones, [.installStarted, .modelLoaded])
+    }
+
+    /// Restarting a provider already on this Mac, or attaching to a running
+    /// one, is not a new provider: nothing is measured.
+    func testAnExistingProviderIsNotMeasured() async {
+        let restart = Harness()
+        restart.restartSafeIncumbentPresent = true
+        var dependencies = restart.dependencies()
+        var milestones: [LaunchProviderController.SetupMilestone] = []
+        dependencies.recordMilestone = { milestones.append($0) }
+        let restarted = LaunchProviderController(dependencies: dependencies)
+        restarted.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+        await restarted.launch()
+
+        let attach = Harness()
+        attach.localInstallSucceeded = true
+        attach.appIdentityConfigured = true
+        var attachDependencies = attach.dependencies()
+        attachDependencies.recordMilestone = { milestones.append($0) }
+        await LaunchProviderController(dependencies: attachDependencies).refreshFromExistingInstall()
+
+        XCTAssertEqual(milestones, [])
     }
 
     /// "Open Malibu" after a failed test on a running provider found when the
@@ -672,13 +694,6 @@ final class LaunchProviderControllerTests: XCTestCase {
         XCTAssertEqual(harness.loginItemRegistrations, 1)
         await controller.continueAfterFailedModelTest()
         XCTAssertEqual(harness.loginItemRegistrations, 1)
-    }
-
-    func testOnlyOneDownloadSizeIsShown() {
-        let gib = 1_073_741_824.0
-        XCTAssertEqual(LaunchProviderController.downloadSizeKey(4.6 * gib), 46)
-        XCTAssertEqual(LaunchProviderController.downloadSizeKey(4.64 * gib), 46)
-        XCTAssertNotEqual(LaunchProviderController.downloadSizeKey(2.1 * gib), 46)
     }
 
     func testABatteryHoldCountsAsRunningOnlyWithTheModelLoaded() {

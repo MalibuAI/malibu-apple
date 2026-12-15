@@ -1897,10 +1897,13 @@ final class MalibuAgent: ObservableObject {
                     providerProjectionEligible: providerProjectionEligible
                 )
                 // #2801 KPI: only a fresh earnings read counts toward the
-                // first $0.01 after setup.
+                // first $0.01 after a fresh setup.
                 if providerProjectionEligible, providerEarnings.earningsProjectionFresh,
                    let lifetime = providerEarnings.usdcLifetime {
-                    OnboardingTimelineStore.shared.recordLifetimeEarnings(lifetime)
+                    OnboardingTimelineStore.shared.recordEarnings(
+                        lifetimeUSDC: lifetime,
+                        lastPaidJobAt: providerEarnings.lastPaidJobAt
+                    )
                 }
             }
             persistDashboardObservation()

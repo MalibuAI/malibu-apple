@@ -8,42 +8,73 @@ final class OnboardingTimelineTests: XCTestCase {
     func testMilestonesNeedAStartAndAreWrittenOnce() {
         var timeline = OnboardingTimeline()
         XCTAssertFalse(timeline.recordModelLoaded(at: start))
-        XCTAssertFalse(timeline.recordFirstRequestPassed(at: start))
-        XCTAssertFalse(timeline.recordLifetimeEarnings(1, at: start))
+        XCTAssertFalse(timeline.recordSelfTestPassed(at: start))
+        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: 1, lastPaidJobAt: start, at: start))
 
+        XCTAssertTrue(timeline.recordAppOpened(at: start.addingTimeInterval(-40)))
+        XCTAssertFalse(timeline.recordAppOpened(at: start))
         XCTAssertTrue(timeline.recordInstallStart(at: start))
-        XCTAssertFalse(timeline.recordInstallStart(at: start.addingTimeInterval(600)))
+        XCTAssertTrue(timeline.recordInstallStart(at: start.addingTimeInterval(600)))
+        XCTAssertEqual(timeline.installStartedAt, start)
+        XCTAssertEqual(timeline.installAttempts, 2)
         XCTAssertTrue(timeline.recordModelLoaded(at: start.addingTimeInterval(90)))
         XCTAssertFalse(timeline.recordModelLoaded(at: start.addingTimeInterval(900)))
-        XCTAssertTrue(timeline.recordFirstRequestPassed(at: start.addingTimeInterval(100)))
+        XCTAssertTrue(timeline.recordSelfTestPassed(at: start.addingTimeInterval(100)))
 
         XCTAssertEqual(timeline.seconds(to: .modelLoaded), 90)
-        XCTAssertEqual(timeline.seconds(to: .firstRequestPassed), 100)
+        XCTAssertEqual(timeline.seconds(to: .selfTestPassed), 100)
+        XCTAssertEqual(timeline.seconds(to: .selfTestPassed, fromAppOpen: true), 140)
         XCTAssertNil(timeline.seconds(to: .firstCentEarned))
         XCTAssertFalse(timeline.isComplete)
     }
 
-    func testTheFirstCentCountsOnlyEarningsAfterSetupStarted() {
-        var timeline = OnboardingTimeline()
-        _ = timeline.recordInstallStart(at: start)
-        // A reinstall on a Mac that earned before: the first read is the baseline.
-        XCTAssertTrue(timeline.recordLifetimeEarnings(3.5, at: start.addingTimeInterval(60)))
-        XCTAssertEqual(timeline.lifetimeEarningsBaselineUSDC, 3.5)
-        XCTAssertFalse(timeline.recordLifetimeEarnings(3.509, at: start.addingTimeInterval(120)))
-        XCTAssertNil(timeline.firstCentEarnedAt)
-        XCTAssertTrue(timeline.recordLifetimeEarnings(3.51, at: start.addingTimeInterval(240)))
-        XCTAssertEqual(timeline.seconds(to: .firstCentEarned), 240)
+    /// A new provider has no earnings until its first paid job, so the first
+    /// fresh read can already hold the first cent: it must count.
+    func testTheFirstReadCanBeTheFirstCent() {
+        var timeline = started()
+        XCTAssertTrue(timeline.recordEarnings(
+            lifetimeUSDC: 0.012,
+            lastPaidJobAt: start.addingTimeInterval(200),
+            at: start.addingTimeInterval(205)
+        ))
+        XCTAssertEqual(timeline.seconds(to: .firstPaidRequest), 200)
+        XCTAssertEqual(timeline.seconds(to: .firstCentEarned), 205)
         XCTAssertTrue(timeline.isComplete)
-        XCTAssertFalse(timeline.recordLifetimeEarnings(9, at: start.addingTimeInterval(500)))
+        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: 9, lastPaidJobAt: start, at: start.addingTimeInterval(500)))
+        XCTAssertFalse(timeline.recordInstallStart(at: start.addingTimeInterval(600)))
+    }
+
+    func testAPaidJobBelowOneCentIsRecordedBeforeTheCent() {
+        var timeline = started()
+        XCTAssertTrue(timeline.recordEarnings(
+            lifetimeUSDC: 0.004,
+            lastPaidJobAt: start.addingTimeInterval(150),
+            at: start.addingTimeInterval(160)
+        ))
+        XCTAssertEqual(timeline.seconds(to: .firstPaidRequest), 150)
+        XCTAssertNil(timeline.firstCentEarnedAt)
+        // Exactly one cent, despite float error.
+        XCTAssertTrue(timeline.recordEarnings(
+            lifetimeUSDC: 0.004 + 0.006,
+            lastPaidJobAt: start.addingTimeInterval(230),
+            at: start.addingTimeInterval(240)
+        ))
+        XCTAssertEqual(timeline.seconds(to: .firstPaidRequest), 150)
         XCTAssertEqual(timeline.seconds(to: .firstCentEarned), 240)
     }
 
-    func testInvalidEarningsAreIgnored() {
+    func testEarningsBeforeTheModelLoadedOrInvalidAreIgnored() {
         var timeline = OnboardingTimeline()
         _ = timeline.recordInstallStart(at: start)
-        XCTAssertFalse(timeline.recordLifetimeEarnings(.nan, at: start))
-        XCTAssertFalse(timeline.recordLifetimeEarnings(-1, at: start))
-        XCTAssertNil(timeline.lifetimeEarningsBaselineUSDC)
+        // Still attached to another provider during the install.
+        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: 3.5, lastPaidJobAt: start, at: start))
+        _ = timeline.recordModelLoaded(at: start.addingTimeInterval(90))
+        // A paid job before the load is not this provider's first.
+        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: 0, lastPaidJobAt: start, at: start.addingTimeInterval(95)))
+        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: .nan, lastPaidJobAt: nil, at: start))
+        XCTAssertFalse(timeline.recordEarnings(lifetimeUSDC: -1, lastPaidJobAt: nil, at: start))
+        XCTAssertNil(timeline.firstPaidRequestAt)
+        XCTAssertNil(timeline.firstCentEarnedAt)
     }
 
     @MainActor
@@ -54,17 +85,18 @@ final class OnboardingTimelineTests: XCTestCase {
         let url = directory.appendingPathComponent("onboarding-timeline.json")
         var clock = start
         let store = OnboardingTimelineStore(url: url, now: { clock })
-        store.recordLifetimeEarnings(1)
+        store.recordEarnings(lifetimeUSDC: 1, lastPaidJobAt: start)
+        store.recordModelLoaded()
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
 
+        store.recordAppOpened()
         store.recordInstallStart()
         clock = start.addingTimeInterval(80)
         store.recordModelLoaded()
         clock = start.addingTimeInterval(95)
-        store.recordFirstRequestPassed()
-        store.recordLifetimeEarnings(0)
+        store.recordSelfTestPassed()
         clock = start.addingTimeInterval(280)
-        store.recordLifetimeEarnings(0.01)
+        store.recordEarnings(lifetimeUSDC: 0.01, lastPaidJobAt: start.addingTimeInterval(270))
 
         let reopened = OnboardingTimelineStore(url: url, now: { clock })
         XCTAssertEqual(reopened.timeline, store.timeline)
@@ -75,9 +107,37 @@ final class OnboardingTimelineTests: XCTestCase {
         )
         XCTAssertEqual(
             Set(object.keys),
-            ["schema", "installStartedAt", "modelLoadedAt", "firstRequestPassedAt", "firstCentEarnedAt", "lifetimeEarningsBaselineUSDC"]
+            [
+                "schema", "appFirstOpenedAt", "installStartedAt", "installAttempts", "modelLoadedAt",
+                "selfTestPassedAt", "firstPaidRequestAt", "firstCentEarnedAt",
+            ]
         )
         let mode = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
+    }
+
+    @MainActor
+    func testTheStoreIgnoresAnOversizedOrForeignFile() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("onboarding-timeline-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("onboarding-timeline.json")
+        try Data(repeating: 0x20, count: OnboardingTimelineStore.maximumFileBytes + 1).write(to: url)
+        XCTAssertEqual(OnboardingTimelineStore(url: url).timeline, OnboardingTimeline())
+        try Data("{\"schema\":\"other\"}".utf8).write(to: url)
+        XCTAssertEqual(OnboardingTimelineStore(url: url).timeline, OnboardingTimeline())
+    }
+
+    @MainActor
+    func testTheSharedStoreIsNotTheRealFileUnderTests() {
+        XCTAssertNotEqual(OnboardingTimelineStore.shared.fileURL, OnboardingTimelineStore.defaultURL)
+    }
+
+    private func started() -> OnboardingTimeline {
+        var timeline = OnboardingTimeline()
+        _ = timeline.recordInstallStart(at: start)
+        _ = timeline.recordModelLoaded(at: start.addingTimeInterval(90))
+        return timeline
     }
 }

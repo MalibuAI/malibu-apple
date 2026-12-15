@@ -7589,6 +7589,10 @@ actor CoordinatorClient {
         await batteryDrainTask?.value
     }
 
+    func operatorPauseInProgressForTest() -> Bool { operatorPauseInProgress }
+
+    func reregisterPendingForTest() -> Bool { reregisterIfOperatorPauseFails }
+
     /// Like autoupdateInFlightOrPending(), but an unreadable marker does not
     /// count: startup recovery handles it, and it must not keep a battery
     /// Mac awake for the life of the process.

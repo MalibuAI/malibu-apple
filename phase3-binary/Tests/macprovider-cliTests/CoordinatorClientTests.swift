@@ -769,6 +769,46 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(finalStates.last, "unavailable")
     }
 
+    func testPowerReturnDuringAPauseThenARefusedHoldLeavesNoStaleReregister() async throws {
+        let recorder = CoordinatorFrameRecorder()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 2)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: recorder, drainTimeoutSeconds: 1,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        let inFlightCandidate = await status.beginRequestIfAccepting(requestID: "in-flight")
+        let inFlight = try XCTUnwrap(inFlightCandidate)
+        let held = await client.holdForBattery()
+        XCTAssertEqual(held, .accepted)
+
+        let pause = Task { await client.pauseByOperator() }
+        while !(await client.operatorPauseInProgressForTest()) { await Task.yield() }
+        await client.releaseBatteryHold() // power returns mid-pause
+        let pending = await client.reregisterPendingForTest()
+        XCTAssertTrue(pending)
+        let refused = await client.holdForBattery() // battery again while the pause still drains
+        XCTAssertEqual(refused, .rejected("operator_pause_in_progress"))
+
+        let paused = await pause.value
+        XCTAssertEqual(paused, .rejected("drain_timeout"))
+        let consumed = await client.reregisterPendingForTest()
+        XCTAssertFalse(consumed, "the failed pause consumes the flag; nothing stale survives it")
+        let fence = await status.operatorPauseFence
+        XCTAssertFalse(fence, "no hold is on, so the failed pause restores serving")
+
+        await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
+        let laterPause = Task { await client.pauseByOperator() }
+        while !(await client.operatorPauseInProgressForTest()) { await Task.yield() }
+        let none = await client.reregisterPendingForTest()
+        XCTAssertFalse(none, "a later pause starts with no re-register pending")
+        _ = await laterPause.value
+    }
+
     func testBatteryHoldAndOperatorPauseNeverLiftEachOther() async throws {
         let status = ProviderStatus(
             modelID: "model-a", modelLoaded: true,

@@ -10,7 +10,8 @@ import Foundation
 /// on a Mac with no configured provider, so the new provider starts from $0.
 /// Restarting, repairing or replacing an existing provider does not start
 /// the clock, and the new provider's milestones are recorded only within the
-/// setup the user started (a relaunch mid-setup ends the measurement).
+/// setup the user started (a relaunch or a new setup window mid-setup ends
+/// the measurement).
 struct OnboardingTimeline: Codable, Equatable {
     static let schema = "malibu.onboarding-timeline.v1"
     static let targetSeconds: TimeInterval = 300
@@ -112,8 +113,11 @@ struct OnboardingTimeline: Codable, Equatable {
             firstPaidRequestAt = lastPaidJobAt
             changed = true
         }
-        // The cent counts only once a paid job after the load was seen, so a
-        // provider identity that earned before cannot complete it at once.
+        // The cent counts only once a paid job since setup start was seen.
+        // Together with excluding a configured provider identity from fresh
+        // setups, an identity that earned before cannot complete it at once.
+        // The paid-job time is the server's clock; a Mac clock running ahead
+        // can delay the cent to a later job, not record it early.
         // Whole micro-USDC, so 0.01 is not missed by float error.
         if firstPaidRequestAt != nil,
            (lifetimeUSDC * 1_000_000).rounded() >= (Self.firstEarningUSDC * 1_000_000).rounded() {

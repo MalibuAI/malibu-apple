@@ -658,8 +658,19 @@ final class LaunchProviderControllerTests: XCTestCase {
     /// A fresh setup that fails after the provider was configured is retried
     /// through the incumbent path; it is still the same measured setup.
     func testARetryAfterAPartialFreshInstallIsStillMeasured() async {
+        // The provider is running by the retry: Malibu reconnects to it.
+        let running = await retriedFreshSetup(providerRunningAtRetry: true)
+        XCTAssertEqual(running, [.installStarted, .modelLoaded, .selfTestPassed])
+        // Not running: the retry reinstalls through the incumbent path and
+        // counts as a second attempt.
+        let stopped = await retriedFreshSetup(providerRunningAtRetry: false)
+        XCTAssertEqual(stopped, [.installStarted, .installStarted, .modelLoaded, .selfTestPassed])
+    }
+
+    private func retriedFreshSetup(providerRunningAtRetry: Bool) async -> [LaunchProviderController.SetupMilestone] {
         let harness = Harness()
         harness.attachHealthy = false
+        harness.markLocalInstallSucceededAfterInstall = providerRunningAtRetry
         var dependencies = harness.dependencies()
         var milestones: [LaunchProviderController.SetupMilestone] = []
         dependencies.recordMilestone = { milestones.append($0) }
@@ -667,13 +678,14 @@ final class LaunchProviderControllerTests: XCTestCase {
         controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
 
         await controller.launch()
-        guard case .failed = controller.stage else { return XCTFail("attach must fail first") }
-
+        guard case .failed = controller.stage else {
+            XCTFail("attach must fail first")
+            return milestones
+        }
         harness.attachHealthy = true
         harness.restartSafeIncumbentPresent = true
         await controller.retry()
-
-        XCTAssertEqual(milestones, [.installStarted, .installStarted, .modelLoaded, .selfTestPassed])
+        return milestones
     }
 
     /// Restarting a provider already on this Mac, or attaching to a running

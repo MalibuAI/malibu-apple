@@ -602,6 +602,18 @@ final class LaunchProviderControllerTests: XCTestCase {
         XCTAssertTrue(controller.installLogLines.contains(OnboardingCopy.selfTestSkippedOutdated))
     }
 
+    func testABatteryHeldProviderIsNotShownAsLive() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        dependencies.batteryHeld = { true }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(controller.stage, .pausedOnBattery(model: harness.configModel))
+    }
+
     /// Opening the window on a running provider is not a setup request: the
     /// login item is registered once it is found live, not before.
     func testPassiveAttachRegistersTheLoginItemOnlyWhenLive() async {

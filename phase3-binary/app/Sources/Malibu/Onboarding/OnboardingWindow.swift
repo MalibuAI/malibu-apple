@@ -45,8 +45,12 @@ enum OnboardingCopy {
         "The provider started, but a test request to \(model) did not complete. \(reason)"
     }
 
-    static let selfTestSkippedOutdated = "This provider software is too old for a local test request; Malibu marked it live without one. Update provider software from Malibu."
+    static let selfTestSkippedOutdated = "This provider software is too old for a local test request, so Malibu marked it live without one."
     static let selfTestOpenAnyway = "Open Malibu"
+    static let installedOnBatteryTitle = "Installed · paused on battery"
+    static func installedOnBatteryDetail(_ model: String) -> String {
+        "\(model) answered a test request on this Mac. Plug in to start serving customers."
+    }
 
     static func loginItemNotAdded(_ reason: String) -> String {
         "Malibu could not add itself to Login Items, so it will not reopen after a restart: \(reason)"
@@ -296,6 +300,19 @@ private struct OnboardingRootView: View {
                             background: true
                         )
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(MalibuBrand.coral)
+                    .keyboardShortcut(.defaultAction)
+            }
+        case let .pausedOnBattery(model):
+            VStack(alignment: .leading, spacing: 16) {
+                stageRow(
+                    title: OnboardingCopy.installedOnBatteryTitle,
+                    detail: OnboardingCopy.installedOnBatteryDetail(model)
+                ) {
+                    Image(systemName: "battery.50").foregroundStyle(.secondary)
+                }
+                Button("Open Malibu") { onDone() }
                     .buttonStyle(.borderedProminent)
                     .tint(MalibuBrand.coral)
                     .keyboardShortcut(.defaultAction)

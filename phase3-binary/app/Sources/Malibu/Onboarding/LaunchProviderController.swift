@@ -19,6 +19,10 @@ final class LaunchProviderController: ObservableObject {
         /// #2801: a real request to the loaded model before "Provider live".
         case testingModel(model: String)
         case live(model: String, tier: TrustTier)
+        /// Installed and its model answered, but the provider is held on
+        /// battery (step 4): the coordinator has not confirmed it serves yet,
+        /// so this is not shown as live.
+        case pausedOnBattery(model: String)
         case failed(stage: String, retryable: Bool, message: String)
     }
 
@@ -65,6 +69,8 @@ final class LaunchProviderController: ObservableObject {
         var loadedModel: @MainActor () -> String? = { nil }
         /// #2801: one request to the loaded model on this Mac.
         var testLoadedModel: @MainActor () async -> ModelSelfTest.Outcome = { .passed }
+        /// The attached provider holds buyer serving on battery.
+        var batteryHeld: @MainActor () -> Bool = { false }
         var runLocalOnlySetup: @MainActor (
             String,
             @escaping @Sendable @MainActor (String) -> Void
@@ -126,7 +132,8 @@ final class LaunchProviderController: ObservableObject {
                         port: ProviderConfig.readDirectInferencePort(),
                         transport: LocalChatTransport()
                     )
-                }
+                },
+                batteryHeld: { agent?.snapshot.batteryHold ?? false }
             )
         }
     }
@@ -423,6 +430,10 @@ final class LaunchProviderController: ObservableObject {
             if !loginItemRegisteredForSetup {
                 await registerLoginItemAtInstallStart()
             }
+            if dependencies.batteryHeld() {
+                stage = .pausedOnBattery(model: dependencies.loadedModel() ?? model)
+                return
+            }
             stage = .live(model: dependencies.loadedModel() ?? model, tier: .provisional)
         } catch {
             stage = .failed(stage: "cliInstall", retryable: true, message: error.localizedDescription)
@@ -572,6 +583,7 @@ final class LaunchProviderController: ObservableObject {
     private func beginInstallProgressWatch() {
         installStartedAt = Date()
         installProgress = .starting
+        startingModelDownloadBytes = nil
         installProgressTask?.cancel()
         installProgressTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -583,7 +595,11 @@ final class LaunchProviderController: ObservableObject {
                 let next = await CLIInstallRunner.ActivityMonitor.snapshot(logLines: logLines)
                 guard !Task.isCancelled else { return }
                 self.installProgress = next
-                if let total = next.downloadTotalBytes, total > 0 {
+                // Read the size from the log in every stage: with serve-first
+                // the model downloads while the progress shows the benchmark.
+                if let total = next.downloadTotalBytes
+                    ?? CLIInstallRunner.ActivityMonitor.parseDownloadBytes(from: logLines)?.total,
+                   total > 0 {
                     self.startingModelDownloadBytes = total
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)

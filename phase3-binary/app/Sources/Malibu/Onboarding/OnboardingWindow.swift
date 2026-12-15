@@ -22,7 +22,7 @@ enum OnboardingWindow {
         let window = NSWindow(contentViewController: hosting)
         window.styleMask = [.titled, .closable]
         window.title = "Set up Malibu"
-        window.setContentSize(NSSize(width: 520, height: 680))
+        window.setContentSize(NSSize(width: 560, height: 760))
         window.center()
         window.isReleasedWhenClosed = false
         return window
@@ -34,11 +34,36 @@ enum OnboardingCopy {
     static let introDetail = "Malibu monitors the background provider and shows earnings here while setup continues."
     static let idleDetail = "Installs provider software, picks a model, and registers this Mac for customer work."
     static let repairDetail = "Repairs the background service while preserving your provider identity and downloaded model files."
-    static let installingFallback = "Installing provider software. First model download and local checks can take 10-30 minutes. This screen updates as each stage starts."
+    static let installingFallback = "Installing provider software. This screen shows each step as it starts."
     static let importingProviderAccess = "Confirming saved provider access before Malibu attaches."
     static let liveDetailPrefix = "Using"
     static let referralCaption = "Paste the code or malibu.tech/j#... link from the person who invited you. Malibu sends it once during setup and does not store the invite."
     static let referralChecking = "Checking provider software..."
+    static let earnTitle = "Earn with this Mac"
+    static let earnDetail = "Paste your invite and launch. Malibu installs the provider, picks the model that fits this Mac, and starts serving. You can still chat locally."
+    static let walletLater = "No wallet needed to start. Add one any time later."
+    static let localTitle = "Run AI on this Mac only"
+    static let localDetail = "No invite or account needed. Private, on Apple Silicon, with an OpenAI and Anthropic compatible local API."
+
+    /// Fit, and download size when the signed catalog reports it (#2801).
+    static func localModelFitLine(_ model: LocalStarterModel, ramGB: Int, rows: [MalibuModelRow]) -> String {
+        let fit = model.fit(forRAMGB: ramGB)
+        guard fit != .wontFit else { return "Needs \(model.minRAMGB) GB memory" }
+        let row = rows.first { $0.id == model.id || $0.displayID == model.id }
+        guard let bytes = row?.downloadTransaction?.estimatedBytes, bytes > 0 else { return fit.label }
+        let gb = (Double(bytes) / 1_073_741_824).formatted(.number.precision(.fractionLength(1)))
+        return "\(fit.label) · \(gb) GB download"
+    }
+
+    static func wontFitHelp(ramGB: Int) -> String {
+        "This Mac has \(ramGB) GB of memory, too little for this model."
+    }
+
+    static func canStartLocal(modelID: String, ramGB: Int) -> Bool {
+        guard let model = LocalStarterModel.catalog.first(where: { $0.id == modelID }) else { return false }
+        return model.fit(forRAMGB: ramGB) != .wontFit
+    }
+
     static let referralUnavailable = "Invite entry is unavailable with the currently installed provider software. Update Malibu and provider software, then check again."
 
     static func advancedFailureDiagnostics(
@@ -59,7 +84,7 @@ private struct OnboardingRootView: View {
     let onDone: () -> Void
     @StateObject private var controller: LaunchProviderController
     @State private var selectedLocalModelID: String = LocalStarterModel.recommended().id
-    @State private var showEarnInviteSetup = false
+    @ObservedObject private var models = ModelManagementStore.shared
 
     init(
         agent: MalibuAgent,
@@ -93,17 +118,24 @@ private struct OnboardingRootView: View {
                         .font(.system(size: 28, weight: .semibold))
                 }
             }
-            Text(OnboardingCopy.intro)
-            Text(OnboardingCopy.introDetail)
-                .foregroundStyle(.secondary)
-
             Divider()
 
-            content
-            Spacer(minLength: 0)
+            ScrollView {
+                content
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
         }
         .padding(28)
         .frame(minWidth: 460, minHeight: 560)
+        // Download sizes for the local picker come from the signed catalog.
+        .task {
+            await models.refresh(
+                currentModelID: nil,
+                peer: MalibuModelPeerEvidence(snapshot: agent.snapshot),
+                background: true
+            )
+        }
         .task {
             if !repairExistingInstall {
                 await controller.refreshReferralInputAvailability()
@@ -117,85 +149,40 @@ private struct OnboardingRootView: View {
         switch controller.stage {
         case .idle:
             if !repairExistingInstall {
+                // #2801 / #2791: earning and local-only sit side by side; the
+                // invite field and Launch button need no disclosure.
                 VStack(alignment: .leading, spacing: 14) {
-                    stageRow(
-                        title: "Run uncensored AI on this Mac",
-                        detail: "No invite or account needed. Runs locally on Apple Silicon with a private OpenAI & Anthropic-compatible API."
+                    setupCard(
+                        title: OnboardingCopy.earnTitle,
+                        detail: OnboardingCopy.earnDetail
                     ) {
                         VStack(alignment: .leading, spacing: 10) {
-                            let ramGB = LocalStarterModel.currentMacRAMGB()
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(LocalStarterModel.catalog) { model in
-                                    let fit = model.fit(forRAMGB: ramGB)
-                                    let isSelected = selectedLocalModelID == model.id
-                                    Button {
-                                        selectedLocalModelID = model.id
-                                    } label: {
-                                        HStack(alignment: .top, spacing: 10) {
-                                            Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                                                .foregroundStyle(isSelected ? MalibuBrand.coral : .secondary)
-                                                .padding(.top, 2)
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                HStack(spacing: 6) {
-                                                    Text(model.displayName)
-                                                        .font(.callout.weight(.semibold))
-                                                        .foregroundStyle(.primary)
-                                                    if model.uncensored {
-                                                        Text("Uncensored")
-                                                            .font(.caption2.weight(.semibold))
-                                                            .padding(.horizontal, 6)
-                                                            .padding(.vertical, 2)
-                                                            .background(MalibuBrand.coral.opacity(0.14), in: Capsule())
-                                                            .foregroundStyle(MalibuBrand.coral)
-                                                    }
-                                                    Spacer()
-                                                    Text(fit.label)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(fit == .fits ? .green : (fit == .tight ? .orange : .secondary))
-                                                }
-                                                Text(model.summary)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                                    .fixedSize(horizontal: false, vertical: true)
-                                            }
-                                        }
-                                        .padding(10)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .background(
-                                            isSelected ? MalibuBrand.coral.opacity(0.07) : Color(nsColor: .controlBackgroundColor),
-                                            in: RoundedRectangle(cornerRadius: 8)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8)
-                                                .stroke(isSelected ? MalibuBrand.coral.opacity(0.6) : Color.primary.opacity(0.08), lineWidth: 1)
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
+                            referralAvailability
+                            launchButton(title: "Launch Provider")
+                                .keyboardShortcut(.defaultAction)
+                            Text(OnboardingCopy.walletLater)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("malibu.onboarding.earn")
+
+                    setupCard(
+                        title: OnboardingCopy.localTitle,
+                        detail: OnboardingCopy.localDetail
+                    ) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            localModelPicker
                             Button("Start Local AI") {
                                 Task { await controller.launchLocalOnly(model: selectedLocalModelID) }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(MalibuBrand.coral)
-                            .keyboardShortcut(.defaultAction)
+                            .disabled(!OnboardingCopy.canStartLocal(
+                                modelID: selectedLocalModelID,
+                                ramGB: LocalStarterModel.currentMacRAMGB()
+                            ))
                         }
                     }
-
-                    DisclosureGroup("Have an invite? Earn by sharing spare capacity", isExpanded: $showEarnInviteSetup) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(OnboardingCopy.idleDetail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            referralAvailability
-                            launchButton(title: "Launch Provider")
-                            Text("No wallet needed to start — add one anytime after.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.top, 8)
-                    }
-                    .font(.callout)
+                    .accessibilityIdentifier("malibu.onboarding.local")
                 }
             } else {
                 stageRow(
@@ -265,57 +252,102 @@ private struct OnboardingRootView: View {
         }
     }
 
+    /// One live progress line (#2801): GB done and total while the model
+    /// downloads, the active stage after it.
     @ViewBuilder
     private var installProgressMeter: some View {
         let progress = controller.installProgress ?? .starting
         VStack(alignment: .leading, spacing: 8) {
             ProgressView(value: progress.overallFraction)
                 .progressViewStyle(.linear)
-            HStack {
+            HStack(alignment: .firstTextBaseline) {
+                Text(progress.progressLine)
+                    .font(.callout)
+                    .monospacedDigit()
+                    .lineLimit(2)
+                    .accessibilityIdentifier("malibu.onboarding.progress")
+                Spacer()
                 if let started = controller.installStartedAt {
-                    Text("Elapsed \(formattedElapsed(since: started))")
+                    Text(formattedElapsed(since: started))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
-                }
-                Spacer()
-                if let percent = progress.percentLabel {
-                    Text(percent)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(CLIInstallRunner.InstallProgress.Stage.allCases.filter { $0 != .starting }, id: \.rawValue) { stage in
-                    HStack(spacing: 8) {
-                        Image(systemName: stageIcon(for: stage, current: progress.stage))
-                            .foregroundStyle(stageColor(for: stage, current: progress.stage))
-                            .font(.caption)
-                            .frame(width: 12)
-                        Text(stage.title)
-                            .font(.caption)
-                            .foregroundStyle(stage <= progress.stage ? Color.primary : Color.secondary)
-                        if stage == progress.stage, let percent = progress.percentLabel {
-                            Text(percent)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                        .accessibilityLabel("Elapsed \(formattedElapsed(since: started))")
                 }
             }
         }
     }
 
-    private func stageIcon(for stage: CLIInstallRunner.InstallProgress.Stage, current: CLIInstallRunner.InstallProgress.Stage) -> String {
-        if stage < current { return "checkmark.circle.fill" }
-        if stage == current { return "circle.inset.filled" }
-        return "circle"
+    private var localModelPicker: some View {
+        let ramGB = LocalStarterModel.currentMacRAMGB()
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(LocalStarterModel.catalog) { model in
+                let fit = model.fit(forRAMGB: ramGB)
+                let fits = fit != .wontFit
+                let isSelected = selectedLocalModelID == model.id
+                Button {
+                    selectedLocalModelID = model.id
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                            .foregroundStyle(isSelected ? MalibuBrand.coral : .secondary)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(model.displayName)
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                if model.uncensored {
+                                    Text("Uncensored")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(MalibuBrand.coral)
+                                }
+                                Spacer()
+                                Text(OnboardingCopy.localModelFitLine(model, ramGB: ramGB, rows: models.rows))
+                                    .font(.caption2)
+                                    .monospacedDigit()
+                                    .foregroundStyle(fit == .fits ? .green : (fit == .tight ? .orange : .secondary))
+                            }
+                            Text(model.summary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        isSelected ? MalibuBrand.coral.opacity(0.07) : Color(nsColor: .controlBackgroundColor),
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(isSelected ? MalibuBrand.coral.opacity(0.6) : Color.primary.opacity(0.08), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!fits)
+                .opacity(fits ? 1 : 0.5)
+                .help(fits ? "" : OnboardingCopy.wontFitHelp(ramGB: ramGB))
+                .accessibilityHint(fits ? "" : OnboardingCopy.wontFitHelp(ramGB: ramGB))
+            }
+        }
     }
 
-    private func stageColor(for stage: CLIInstallRunner.InstallProgress.Stage, current: CLIInstallRunner.InstallProgress.Stage) -> Color {
-        if stage < current { return .green }
-        if stage == current { return MalibuBrand.coral }
-        return .secondary
+    @ViewBuilder
+    private func setupCard<Content: View>(title: String, detail: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.headline)
+            Text(detail)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08), lineWidth: 1))
     }
 
     @ViewBuilder

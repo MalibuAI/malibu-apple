@@ -529,6 +529,20 @@ final class LaunchProviderControllerTests: XCTestCase {
         }
     }
 
+    /// #2801: "Provider live" names the model the provider loaded, not the
+    /// configured one, when the provider reports it.
+    func testLiveNamesTheLoadedModelWhenTheProviderReportsIt() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        dependencies.loadedModel = { "mlx-community/Qwen3-8B-4bit" }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(controller.stage, .live(model: "mlx-community/Qwen3-8B-4bit", tier: .provisional))
+    }
+
     private func freshController(
         _ harness: Harness,
         replacementConfirmed: Bool = false

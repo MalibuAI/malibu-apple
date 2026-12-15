@@ -52,6 +52,8 @@ final class LaunchProviderController: ObservableObject {
         var providerStartFailure: @MainActor () -> String?
         var appIdentityConfigured: @MainActor () async -> Bool
         var waitBeforeImportRetry: @MainActor () async throws -> Void
+        /// The model the running provider reports as loaded, if any (#2801).
+        var loadedModel: @MainActor () -> String? = { nil }
         var runLocalOnlySetup: @MainActor (
             String,
             @escaping @Sendable @MainActor (String) -> Void
@@ -100,6 +102,13 @@ final class LaunchProviderController: ObservableObject {
                     try await Task.sleep(
                         nanoseconds: UInt64(MalibuOnboardingTimeouts.providerTokenImportRetryIntervalSec * 1_000_000_000)
                     )
+                },
+                loadedModel: {
+                    guard let snapshot = agent?.snapshot,
+                          snapshot.currentModelIDFromStatus,
+                          snapshot.currentModelLoaded != false,
+                          let model = snapshot.currentModelID, !model.isEmpty else { return nil }
+                    return model
                 }
             )
         }
@@ -236,7 +245,7 @@ final class LaunchProviderController: ObservableObject {
                     ?? ProviderLogDiagnostics.timeoutMessage(logHint: ProviderLogDiagnostics.logHint())
                 throw launchdMonitorUnavailableError(message: message)
             }
-            let activeModel = dependencies.readConfigModel() ?? trimmed
+            let activeModel = dependencies.loadedModel() ?? dependencies.readConfigModel() ?? trimmed
             stage = .live(model: activeModel, tier: .provisional)
         } catch {
             stage = .failed(stage: "localSetup", retryable: true, message: error.localizedDescription)
@@ -367,7 +376,7 @@ final class LaunchProviderController: ObservableObject {
                 throw launchdMonitorUnavailableError(message: message)
             }
             try await dependencies.registerLoginItem()
-            let model = dependencies.readConfigModel() ?? "installed"
+            let model = dependencies.loadedModel() ?? dependencies.readConfigModel() ?? "installed"
             stage = .live(model: model, tier: .provisional)
         } catch {
             stage = .failed(stage: "cliInstall", retryable: true, message: error.localizedDescription)

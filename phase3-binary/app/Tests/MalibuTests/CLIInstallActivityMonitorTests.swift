@@ -42,7 +42,7 @@ final class CLIInstallActivityMonitorTests: XCTestCase {
         XCTAssertEqual(progress.stage, .downloadingModel)
         XCTAssertEqual(progress.downloadFraction, 0.42)
         XCTAssertEqual(progress.percentLabel, "42%")
-        XCTAssertEqual(progress.detail, "Downloading model weights — 42%")
+        XCTAssertEqual(progress.detail, "Downloading model weights: 42%")
         XCTAssertGreaterThan(progress.overallFraction, 0.4)
         XCTAssertLessThan(progress.overallFraction, 0.88)
     }
@@ -65,7 +65,7 @@ final class CLIInstallActivityMonitorTests: XCTestCase {
         )
         XCTAssertEqual(progress.stage, .autotune)
         XCTAssertNil(progress.downloadFraction)
-        XCTAssertTrue(progress.detail.contains("10–30 minutes"))
+        XCTAssertFalse(progress.detail.contains("minutes"))
         XCTAssertEqual(progress.overallFraction, 0.88, accuracy: 0.001)
     }
 
@@ -154,7 +154,7 @@ final class CLIInstallActivityMonitorTests: XCTestCase {
     func testAutotuneWithoutStepLinesKeepsGenericMessage() {
         let progress = CLIInstallRunner.ActivityMonitor.progress(processLines: autotuneProcess, logLines: ["Fetching catalog"])
         XCTAssertEqual(progress.stage, .autotune)
-        XCTAssertEqual(progress.detail, "Checking which model fits this Mac — often 10–30 minutes on first run.")
+        XCTAssertEqual(progress.detail, "Checking which model fits this Mac.")
     }
 
     func testStaleStepLinesDoNotOverrideLaterStages() {

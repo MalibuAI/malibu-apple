@@ -809,6 +809,45 @@ final class CoordinatorClientTests: XCTestCase {
         _ = await laterPause.value
     }
 
+    func testBatteryHoldWhosePublishFailedIsPublishedAgainOnReconnect() async throws {
+        let recorder = CoordinatorFrameRecorder()
+        let failSends = FailSwitch()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: recorder,
+            sendOverride: { frame in
+                if failSends.on { throw URLError(.networkConnectionLost) }
+                await recorder.append(frame)
+            },
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        failSends.on = true
+        let held = await client.holdForBattery() // the draining publish throws
+        XCTAssertEqual(held, .accepted)
+        await client.waitForBatteryDrainForTest()
+        let heldStates = await recorder.frames.filter { $0["type"] as? String == "state_update" }
+        XCTAssertTrue(heldStates.isEmpty, "nothing reached the coordinator while sends failed")
+
+        failSends.on = false
+        try await client.handleCoordinatorPayloadForTest([
+            "type": "hello_ack",
+            "assigned_id": "assigned-v1",
+            "heartbeat_interval_s": 30,
+        ])
+        let reconnectStates = await recorder.frames.filter { $0["type"] as? String == "state_update" }
+        let firstState = try XCTUnwrap(reconnectStates.first, "missing post-admission state_update")
+        XCTAssertEqual(firstState["state"] as? String, "unavailable")
+        XCTAssertEqual(firstState["reason"] as? String, "on_battery")
+        XCTAssertFalse(reconnectStates.contains { ["ready", "busy"].contains($0["state"] as? String) })
+        let fence = await status.operatorPauseFence
+        XCTAssertTrue(fence)
+    }
+
     func testBatteryHoldAndOperatorPauseNeverLiftEachOther() async throws {
         let status = ProviderStatus(
             modelID: "model-a", modelLoaded: true,
@@ -13117,6 +13156,15 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(heartbeat["slots_free"] as? Int, 2)
         XCTAssertEqual(heartbeat["slots_total"] as? Int, 2)
         XCTAssertNil(heartbeat["local_usage"])
+    }
+
+    private final class FailSwitch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var on: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return value }
+            set { lock.lock(); value = newValue; lock.unlock() }
+        }
     }
 
     private func makeClient(

@@ -644,6 +644,270 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(states, ["draining", "unavailable", "ready"])
     }
 
+    func testBatteryHoldDrainsFencesAndReleasesWithoutPersisting() async throws {
+        let fixture = try LifecycleFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let before = try fixture.record()
+        let recorder = CoordinatorFrameRecorder()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let client = try await makeClient(
+            status: status, recorder: recorder,
+            lifecycleStateStore: fixture.store, lifecycleOperationID: fixture.operationID,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: fixture.root)
+        )
+
+        let held = await client.holdForBattery()
+        XCTAssertEqual(held, .accepted)
+        await client.waitForBatteryDrainForTest()
+        let heldSnapshot = await status.snapshot()
+        XCTAssertEqual(heldSnapshot.status, .unavailable)
+        let heldBattery = await status.batteryHold
+        XCTAssertTrue(heldBattery)
+        let heldRequest = await status.beginRequestIfAccepting(requestID: "battery-request")
+        XCTAssertNil(heldRequest, "a battery hold fences buyer work")
+        let replay = await client.holdForBattery()
+        XCTAssertEqual(replay, .accepted)
+        // Ready publishers cannot reopen routing under the hold.
+        await status.setState(.ready, reason: "warm_up complete")
+        let backstop = await status.snapshot()
+        XCTAssertEqual(backstop.status, .unavailable)
+
+        await client.releaseBatteryHold()
+        let released = await status.snapshot()
+        XCTAssertEqual(released.status, .ready)
+        let releasedBattery = await status.batteryHold
+        XCTAssertFalse(releasedBattery)
+        let after = try fixture.record()
+        XCTAssertEqual(after.sequence, before.sequence, "a battery hold is never written to the lifecycle state")
+        XCTAssertFalse(after.operatorPauseRequested)
+
+        let frames = await recorder.frames
+        let updates = frames.compactMap { frame -> String? in
+            guard frame["type"] as? String == "state_update" else { return nil }
+            return "\(frame["state"] as? String ?? "?"):\(frame["reason"] as? String ?? "?")"
+        }
+        XCTAssertEqual(updates, ["draining:on_battery_draining", "unavailable:on_battery", "ready:power_restored"])
+    }
+
+    func testBatteryHoldIsRefusedWhileAPauseDrainsAndWhileExiting() async throws {
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 2)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: CoordinatorFrameRecorder(), drainTimeoutSeconds: 30,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        let inFlightCandidate = await status.beginRequestIfAccepting(requestID: "in-flight")
+        let inFlight = try XCTUnwrap(inFlightCandidate)
+        let pause = Task { await client.pauseByOperator() }
+        var draining = false
+        for _ in 0..<200 {
+            if await status.snapshot().status == .draining { draining = true; break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(draining)
+        let refused = await client.holdForBattery()
+        XCTAssertEqual(refused, .rejected("operator_pause_in_progress"))
+        let heldWhileDraining = await status.batteryHold
+        XCTAssertFalse(heldWhileDraining)
+        await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
+        let paused = await pause.value
+        XCTAssertEqual(paused, .accepted)
+        _ = await client.resumeByOperator()
+
+        await client.beginSignalShutdown()
+        let exiting = await client.holdForBattery()
+        XCTAssertEqual(exiting, .rejected("shutting_down"))
+    }
+
+    func testAFailedOperatorPauseUnderABatteryHoldKeepsTheFence() async throws {
+        let recorder = CoordinatorFrameRecorder()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 2)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: recorder, drainTimeoutSeconds: 1,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        // Buyer work in flight keeps both drains open past the pause's timeout.
+        let inFlightCandidate = await status.beginRequestIfAccepting(requestID: "in-flight")
+        let inFlight = try XCTUnwrap(inFlightCandidate)
+        let held = await client.holdForBattery()
+        XCTAssertEqual(held, .accepted)
+        let paused = await client.pauseByOperator()
+        XCTAssertEqual(paused, .rejected("drain_timeout"))
+
+        let snapshot = await status.snapshot()
+        XCTAssertEqual(snapshot.status, .draining, "buyer work is still in flight: not reported drained")
+        let fence = await status.operatorPauseFence
+        XCTAssertTrue(fence, "a failed pause must not lower the battery fence")
+        let refused = await status.beginRequestIfAccepting(requestID: "new-buyer")
+        XCTAssertNil(refused)
+        let states = await recorder.frames.compactMap { frame -> String? in
+            guard frame["type"] as? String == "state_update" else { return nil }
+            return frame["state"] as? String
+        }
+        XCTAssertEqual(states, ["draining", "draining", "draining"], "draining until the work ends, never ready")
+
+        await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
+        await client.waitForBatteryDrainForTest()
+        let drained = await status.snapshot()
+        XCTAssertEqual(drained.status, .unavailable)
+        let finalStates = await recorder.frames.compactMap { frame -> String? in
+            guard frame["type"] as? String == "state_update" else { return nil }
+            return frame["state"] as? String
+        }
+        XCTAssertEqual(finalStates.last, "unavailable")
+    }
+
+    func testPowerReturnDuringAPauseThenARefusedHoldLeavesNoStaleReregister() async throws {
+        let recorder = CoordinatorFrameRecorder()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 2)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: recorder, drainTimeoutSeconds: 1,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        let inFlightCandidate = await status.beginRequestIfAccepting(requestID: "in-flight")
+        let inFlight = try XCTUnwrap(inFlightCandidate)
+        let held = await client.holdForBattery()
+        XCTAssertEqual(held, .accepted)
+
+        let pause = Task { await client.pauseByOperator() }
+        while !(await client.operatorPauseInProgressForTest()) { await Task.yield() }
+        await client.releaseBatteryHold() // power returns mid-pause
+        let pending = await client.reregisterPendingForTest()
+        XCTAssertTrue(pending)
+        let refused = await client.holdForBattery() // battery again while the pause still drains
+        XCTAssertEqual(refused, .rejected("operator_pause_in_progress"))
+
+        let paused = await pause.value
+        XCTAssertEqual(paused, .rejected("drain_timeout"))
+        let consumed = await client.reregisterPendingForTest()
+        XCTAssertFalse(consumed, "the failed pause consumes the flag; nothing stale survives it")
+        let fence = await status.operatorPauseFence
+        XCTAssertFalse(fence, "no hold is on, so the failed pause restores serving")
+
+        await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
+        let laterPause = Task { await client.pauseByOperator() }
+        while !(await client.operatorPauseInProgressForTest()) { await Task.yield() }
+        let none = await client.reregisterPendingForTest()
+        XCTAssertFalse(none, "a later pause starts with no re-register pending")
+        _ = await laterPause.value
+    }
+
+    func testBatteryHoldWhosePublishFailedIsPublishedAgainOnReconnect() async throws {
+        let recorder = CoordinatorFrameRecorder()
+        let failSends = FailSwitch()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: recorder,
+            sendOverride: { frame in
+                if failSends.on { throw URLError(.networkConnectionLost) }
+                await recorder.append(frame)
+            },
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        failSends.on = true
+        let held = await client.holdForBattery() // the draining publish throws
+        XCTAssertEqual(held, .accepted)
+        await client.waitForBatteryDrainForTest()
+        let heldStates = await recorder.frames.filter { $0["type"] as? String == "state_update" }
+        XCTAssertTrue(heldStates.isEmpty, "nothing reached the coordinator while sends failed")
+
+        failSends.on = false
+        try await client.handleCoordinatorPayloadForTest([
+            "type": "hello_ack",
+            "assigned_id": "assigned-v1",
+            "heartbeat_interval_s": 30,
+        ])
+        let reconnectStates = await recorder.frames.filter { $0["type"] as? String == "state_update" }
+        let firstState = try XCTUnwrap(reconnectStates.first, "missing post-admission state_update")
+        XCTAssertEqual(firstState["state"] as? String, "unavailable")
+        XCTAssertEqual(firstState["reason"] as? String, "on_battery")
+        XCTAssertFalse(reconnectStates.contains { ["ready", "busy"].contains($0["state"] as? String) })
+        let fence = await status.operatorPauseFence
+        XCTAssertTrue(fence)
+    }
+
+    func testBatteryHoldIsRefusedWhileAnUpdateIsInFlight() async throws {
+        let recorder = CoordinatorFrameRecorder()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: recorder,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        await client.setCoordinatorRecommendationInFlightForTest("9.9.9")
+        let refused = await client.holdForBattery()
+        XCTAssertEqual(refused, .rejected("autoupdate_pending"))
+        let fence = await status.operatorPauseFence
+        XCTAssertFalse(fence)
+
+        await client.setCoordinatorRecommendationInFlightForTest(nil)
+        let held = await client.holdForBattery()
+        XCTAssertEqual(held, .accepted)
+    }
+
+    func testBatteryHoldAndOperatorPauseNeverLiftEachOther() async throws {
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: CoordinatorFrameRecorder(),
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+
+        // Battery first, then the operator pauses; power back keeps the pause.
+        _ = await client.holdForBattery()
+        await client.waitForBatteryDrainForTest()
+        let paused = await client.pauseByOperator()
+        XCTAssertEqual(paused, .accepted)
+        await client.releaseBatteryHold()
+        var snapshot = await status.snapshot()
+        XCTAssertEqual(snapshot.status, .unavailable)
+        var fence = await status.operatorPauseFence
+        XCTAssertTrue(fence, "power return must not lift an operator pause")
+
+        // Operator pause first, then battery; the operator's resume keeps the hold.
+        _ = await client.holdForBattery()
+        let resumed = await client.resumeByOperator()
+        XCTAssertEqual(resumed, .accepted)
+        snapshot = await status.snapshot()
+        XCTAssertEqual(snapshot.status, .unavailable)
+        fence = await status.operatorPauseFence
+        XCTAssertTrue(fence, "an operator resume must not lift a battery hold")
+
+        await client.releaseBatteryHold()
+        snapshot = await status.snapshot()
+        XCTAssertEqual(snapshot.status, .ready)
+    }
+
     func testOperatorResumePublishesGraceBeforeReadyAndDoesNotRenewOnReplay() async throws {
         let fixture = try LifecycleFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -12917,6 +13181,15 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertNil(heartbeat["local_usage"])
     }
 
+    private final class FailSwitch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var on: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return value }
+            set { lock.lock(); value = newValue; lock.unlock() }
+        }
+    }
+
     private func makeClient(
         status: ProviderStatus,
         recorder: CoordinatorFrameRecorder,
@@ -13229,6 +13502,62 @@ final class CoordinatorClientTests: XCTestCase {
     // pause / terminal exit) releases the assertion so a paused provider may
     // sleep, and re-declaring it (resume) re-arms keep-awake. This pins the
     // audit fix for the operator-pause over-hold.
+    func testBatteryHoldReleasesKeepAwakeAfterDrainAndReArmsOnPower() async throws {
+        let status = ProviderStatus(
+            modelID: "model-a",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let runtime = try await ModelRuntime(modelID: nil)
+        var config = AppConfig.defaults(configPath: "/tmp/macprovider-test.yaml")
+        config.coordinatorURL = "wss://127.0.0.1:8444/ws/provider"
+        config.providerID = "mp-0123456789abcdef0123456789abcdef"
+        config.model = "model-a"
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+
+        let spy = SpySleepAssertionFactory()
+        let client = try XCTUnwrap(CoordinatorClient(
+            config: config,
+            modelRuntime: runtime,
+            providerStatus: status,
+            attestationGenerator: StaticAttestationGenerator(token: nil),
+            sleepAssertionFactory: { spy.make() },
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome),
+            lifecycleStateStore: ProviderLifecycleStateStore(
+                url: markerHome.appendingPathComponent("lifecycle", isDirectory: true).appendingPathComponent("state-v1.json")
+            ),
+            operatorResumeLeaseStore: ProviderLifecycleLeaseStore(
+                url: markerHome.appendingPathComponent("operator-resume-lease.json")
+            )
+        ))
+        await client.setSleepAssertionDesiredForTest(true)
+
+        // In-flight buyer work keeps the Mac awake until it finishes.
+        let inFlightCandidate = await status.beginRequestIfAccepting(requestID: "in-flight")
+        let inFlight = try XCTUnwrap(inFlightCandidate)
+        let result = await client.holdForBattery()
+        XCTAssertEqual(result, .accepted)
+        let refused = await status.beginRequestIfAccepting(requestID: "new-buyer")
+        XCTAssertNil(refused, "the fence goes up before the drain")
+        var held = await client.sleepAssertionIsHeldForTest()
+        XCTAssertTrue(held, "keep-awake stays while buyer work is in flight")
+        await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
+        await client.waitForBatteryDrainForTest()
+        held = await client.sleepAssertionIsHeldForTest()
+        XCTAssertFalse(held, "a drained battery hold lets the Mac sleep")
+
+        // An operator pause and resume under the hold keep the Mac free to sleep.
+        _ = await client.pauseByOperator()
+        _ = await client.resumeByOperator()
+        held = await client.sleepAssertionIsHeldForTest()
+        XCTAssertFalse(held, "an operator resume under a battery hold must not re-arm keep-awake")
+
+        await client.releaseBatteryHold()
+        held = await client.sleepAssertionIsHeldForTest()
+        XCTAssertTrue(held, "power return re-arms keep-awake")
+    }
+
     func testSleepAssertionFollowsServingIntent() async throws {
         let status = ProviderStatus(
             modelID: "model-a",

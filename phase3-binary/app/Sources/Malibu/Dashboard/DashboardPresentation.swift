@@ -76,8 +76,14 @@ extension AgentSnapshotPresenter {
         switch s.state {
         case .paused: return StatusPill(label: "Paused", tone: .neutral)
         case .idle: return StatusPill(label: "Not running", tone: .neutral)
-        case .error: return StatusPill(label: "Needs attention", tone: .attention)
         default: break
+        }
+        if s.state == .error { return StatusPill(label: "Needs attention", tone: .attention) }
+        // The provider said it holds serving on battery: that, not the
+        // missing buyer routing it causes, is the status. A real problem
+        // (an attention-level finding) still shows.
+        if s.batteryHold, !(status.phase == .needsAttention && status.tone == .attention) {
+            return StatusPill(label: batteryHoldTitle, tone: .neutral)
         }
         switch status.phase {
         case .live:

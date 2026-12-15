@@ -103,6 +103,8 @@ struct AgentSnapshot: Equatable {
     var lifecycleWriter: String?
     var lifecycleOperationID: String?
     var lifecycleOperatorPaused: Bool?
+    /// #2801 step 4: the provider holds buyer serving while this Mac is on battery.
+    var batteryHold = false
     var lifecycleLastRestart: ProviderLifecycleEventSnapshot?
     var lifecycleLastRejection: ProviderLifecycleEventSnapshot?
     var lifecycleLastUpdate: ProviderLifecycleEventSnapshot?
@@ -385,6 +387,7 @@ struct AgentSnapshot: Equatable {
         lifecycleWriter = nil
         lifecycleOperationID = nil
         lifecycleOperatorPaused = nil
+        batteryHold = false
         lifecycleLastRestart = nil
         lifecycleLastRejection = nil
         lifecycleLastUpdate = nil
@@ -1418,6 +1421,9 @@ enum AgentSnapshotPresenter {
         return (s.currentModelID ?? "").isEmpty || s.currentModelLoaded == false
     }
 
+    static let batteryHoldTitle = "Paused on battery"
+    static let batteryHoldDetail = "This Mac takes no customer work while it runs on battery. Serving resumes when it is plugged in."
+
     static func publicStatus(_ s: AgentSnapshot) -> PublicStatus {
         // #2801: before the first status read nothing below is known yet.
         if isAwaitingFirstStatus(s), !s.providerSoftwareRepairInProgress, s.diagnosticFindings.isEmpty {
@@ -1474,6 +1480,15 @@ enum AgentSnapshotPresenter {
                     safeNextAction: "Choose Resume when ready."
                 ),
                 s
+            )
+        }
+        // #2801 step 4: below diagnostics, repairs, errors and the operator's
+        // pause; above the missing routing the hold itself causes.
+        if s.batteryHold, s.state != .idle, s.state != .error {
+            return PublicStatus(
+                title: batteryHoldTitle,
+                detail: batteryHoldDetail,
+                safeNextAction: "Plug this Mac into power."
             )
         }
         if isNetworkReady(s, at: Date()) {

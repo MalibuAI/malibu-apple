@@ -872,6 +872,12 @@ enum CLIUpdateRunner {
             if await health?.ready == true, await status?.networkState == "buyer_serving" {
                 return true
             }
+            // #2801 step 4: the updated provider runs and holds serving on
+            // battery by design (its /v1/health answers 503 then); plugging
+            // in resumes it.
+            if await status?.batteryHold == true, await status?.modelLoaded == true {
+                return true
+            }
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
             do {

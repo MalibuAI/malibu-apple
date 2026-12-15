@@ -2006,6 +2006,9 @@ actor ProviderStatus {
     /// can make the provider ready or busy; only clearing the fence, which
     /// CoordinatorClient does on resume alone, re-opens routing.
     private(set) var operatorPauseFence = false
+    /// #2801 step 4: CoordinatorClient holds buyer serving on battery. Only
+    /// reported on `/v1/status`; the fence above does the holding.
+    private(set) var batteryHold = false
     private(set) var localCreativeHold = false
     /// #2772: reloads a language model released for an operator pause before
     /// a local request is admitted, so the Mac can still use its own model.
@@ -2073,6 +2076,10 @@ actor ProviderStatus {
         cbAdmissionHold.holdsTotal += 1
         preemptAdmittedLocalWork()
         return true
+    }
+
+    func setBatteryHold(_ held: Bool) {
+        batteryHold = held
     }
 
     func setOperatorPauseFence(_ paused: Bool) {

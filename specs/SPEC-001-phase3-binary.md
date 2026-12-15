@@ -1,6 +1,37 @@
 # SPEC-001 — Phase 3 Binary: Mac Provider Inference CLI
 
-**Version:** 1.9.69 (2026-12-10, a paused provider releases its model memory and stops idle prewarm)
+**Version:** 1.9.70 (2026-12-15, a provider serves buyers only on external power)
+
+**Change log v1.9.70 (2026-12-15, Related: #2801):** §SPEC-001-R011: a
+serve that joins the network (has a coordinator client; the hold can start
+before the session opens) holds buyer serving while the Mac runs on
+battery (`pause_on_battery`, default true; env
+`MACPROVIDER_PAUSE_ON_BATTERY`). The power source is read every 10 s;
+two consecutive battery reads (one at boot) set the operator pause fence at
+once (no new buyer work; local work is still admitted once the drain ends),
+publish `draining` with reason `on_battery_draining`, and let buyer work
+already in flight finish with no drain timeout. Once drained the provider
+publishes `unavailable` with reason `on_battery` and drops the keep-awake
+assertion. The first external
+power read clears the hold and re-registers, as an operator resume does. An
+unknown power source changes nothing, but three unknown reads in a row end a
+hold. A refused hold (operator pause still draining, update in flight or
+pending commit, process exiting) is retried after five more battery reads,
+so serving on battery after a refusal lasts about a minute past the cause.
+While a hold still drains, every reset of the held state reports `draining`,
+never `unavailable`, so the provider is not reported drained early. No update starts while
+held; power return re-registers and the coordinator offers it again. The hold is held in memory only: it is
+never written to the lifecycle state, so a restart starts unheld and reads the
+power source again. It never lifts an operator pause, and an operator resume
+does not lift it. Local requests are admitted while held, but not during the
+drain (R011 item 4). New wire reasons: `on_battery_draining`, `on_battery` and
+`power_restored`. A session accepted while held
+skips the serving-proof boundary until power returns, like a paused one; the
+lifecycle record is not changed by a hold. `/v1/status` gains `battery_hold`;
+the watchdog (standalone and installer copies) does not treat a held provider
+as unhealthy, `provider verify` names the hold, and Malibu's post-update check
+accepts a provider whose `/v1/status` reports a loaded model and the hold. No coordinator wire field, trust tier or attestation
+label changes.
 
 **Change log v1.9.69 (2026-12-10, Related: #2772):** FR-16: idle prewarm
 also skips while the operator pause fence is set (`operator_paused`) and under
@@ -2146,6 +2177,11 @@ model path), `coordinator_url`, `log_format` (`json` or `text`),
 | `idle_prewarm.max_tokens` | `--idle-prewarm-max-tokens` | 1 | 1…8 |
 | `idle_prewarm.prompt` | `--idle-prewarm-prompt` | `"warm"` | 1…64 bytes |
 | `idle_prewarm.run_on_battery` | `--idle-prewarm-on-battery` | **off** | bool |
+| `pause_on_battery` (top level; env `MACPROVIDER_PAUSE_ON_BATTERY`) | none | **on** | bool |
+
+`pause_on_battery` (#2801) holds buyer serving while the Mac is on battery
+(see the v1.9.70 change log). While held, the pause fence also skips idle
+prewarm, so `idle_prewarm.run_on_battery` has no effect then.
 
 The YAML config keys (`idle_threshold_seconds`, `tick_seconds`, `run_on_battery`)
 differ in spelling from their CLI flags (`--idle-prewarm-idle-threshold-s`,
@@ -2247,7 +2283,10 @@ URL requested. Each poll evaluates three layers:
    is not `buyer_serving` and `/v1/status` `lifecycle.state` is
    `paused_by_operator`, the reason is `paused by operator (resume it from
    Malibu or its control socket)`, whether or not the coordinator is
-   connected, with the same not-serving outcome.
+   connected, with the same not-serving outcome. When `/v1/status`
+   `battery_hold` is true (#2801), both the local and network layers report
+   `held on battery (plug this Mac into power to serve)`, with the same
+   not-serving outcome.
 3. **Public feed** reads `GET /v1/stats/routability` (SPEC-017) on the
    coordinator the running provider reports in `/v1/status` `coordinator_origin`
    (`wss`/`https` map to `https`; `ws`/`http` only for a loopback host), never on
@@ -2924,6 +2963,11 @@ engine path:
    provider or one with no loaded model (other than one released for an
    operator pause) MUST reject new local work with the same 503
    `provider_paused` a buyer gets.
+   A battery hold (#2801, `pause_on_battery`) uses the same fence: it is set
+   before the drain, and the drain waits for network work with no timeout.
+   Local work already admitted keeps running; like any draining provider, it
+   rejects new local work until the drain ends, then admits it while held.
+   The model is not released for it.
    A coordinator-initiated drain leaves admitted local work running. A runtime
    (warm-swap) drain preempts admitted local work. Process-exit
    and update drains MUST preempt admitted local work, settle queued local

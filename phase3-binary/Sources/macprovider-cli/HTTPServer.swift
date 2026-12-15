@@ -1332,7 +1332,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     localImageStatus: await images?.status(),
                     warmModels: warmModels?.views.value,
                     engineRuntimeSnapshot: engineRuntimeSnapshot,
-                    modelReleasedForOperatorPause: await (modelRuntime as? ModelRuntime)?.isReleasedForOperatorPause ?? false
+                    modelReleasedForOperatorPause: await (modelRuntime as? ModelRuntime)?.isReleasedForOperatorPause ?? false,
+                    batteryHold: await providerStatus.batteryHold
                 )
             )
         }
@@ -3715,7 +3716,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         localImageStatus: [String: Any]? = nil,
         warmModels: [WarmModelMemberView]? = nil,
         engineRuntimeSnapshot: EngineRuntimeSnapshot? = nil,
-        modelReleasedForOperatorPause: Bool = false
+        modelReleasedForOperatorPause: Bool = false,
+        batteryHold: Bool = false
     ) -> [String: Any] {
         let observedAt = Date()
         let observationID = UUID().uuidString.lowercased()
@@ -3790,6 +3792,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             // on the separate app train) keep local chat while paused.
             "model_loaded": effectiveModelLoaded || modelReleasedForOperatorPause,
             "model_released_for_operator_pause": modelReleasedForOperatorPause,
+            "battery_hold": batteryHold,
             "verification_tier": CoordinatorClient.verificationTier(runtimeSource: snapshot.coordinatorRuntimeSource),
             "probed_capabilities": effectiveModelLoaded
                 ? (CapabilityProbeEvaluator.evaluateLoadedRuntime(

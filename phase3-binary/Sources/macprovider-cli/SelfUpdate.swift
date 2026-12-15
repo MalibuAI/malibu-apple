@@ -4143,7 +4143,9 @@ struct LocalStatusFormatter {
         latestVersion: String?,
         ownerLogin: String?,
         donorMode: Bool,
-        staleRecommendationSince: Date?
+        staleRecommendationSince: Date?,
+        upgradeSwitchedAt: Date? = RecommendationStateStore.readUpgradeSwitch(),
+        now: Date = Date()
     ) -> String {
         let coordinator = status["coordinator"] as? [String: Any] ?? [:]
         let lifecycle = status["lifecycle"] as? [String: Any] ?? [:]
@@ -4167,10 +4169,10 @@ struct LocalStatusFormatter {
             nextStep = nil
         } else if lifecycleReason == "autotune_evidence_required"
             || (lifecycleReason == "autotune_model_cap_exceeded"
-                && AutotuneModelUpgrade.evidenceRecentlySubmitted(try? HardwareEvidenceOutcomeStore.read(), now: Date()))
+                && AutotuneModelUpgrade.upgradeAwaitingVerification(switchedAt: upgradeSwitchedAt, now: now))
         {
-            // SPEC-023-R030: a cap refusal right after an upgrade submitted
-            // evidence is the network still verifying it, not a failure.
+            // SPEC-023-R030: a cap refusal after an upgrade switched models
+            // is the network still verifying its evidence, not a failure.
             title = "Pending hardware verification"
             nextStep = "Run `malibu-cli autotune --recommend --freshness-check --require-hardware-evidence` while online. Recently submitted evidence may still be awaiting operator approval."
         } else if lifecycleReason == "autotune_evidence_invalid"

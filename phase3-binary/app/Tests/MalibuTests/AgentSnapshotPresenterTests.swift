@@ -583,30 +583,28 @@ final class AgentSnapshotPresenterTests: XCTestCase {
         XCTAssertEqual(AgentSnapshotPresenter.short(snapshot), "Serving")
     }
 
-    func testCapRefusalRightAfterAnUpgradeSubmissionReadsAsPending() throws {
-        let submittedAt = Date().addingTimeInterval(-600)
-        let record = Data(#"{"outcome":"submitted","recorded_at":"\#(ISO8601DateFormatter().string(from: submittedAt))"}"#.utf8)
-        let parsed = try XCTUnwrap(AgentSnapshotPresenter.lastHardwareEvidenceSubmission(from: record))
-        XCTAssertEqual(parsed.timeIntervalSince1970, submittedAt.timeIntervalSince1970, accuracy: 1)
-        XCTAssertNil(AgentSnapshotPresenter.lastHardwareEvidenceSubmission(
-            from: Data(#"{"outcome":"failed","recorded_at":"2026-12-15T00:00:00Z"}"#.utf8)
-        ))
+    func testCapRefusalAfterAnUpgradeSwitchReadsAsPending() throws {
+        let switchedAt = Date().addingTimeInterval(-3 * 3_600)
+        let record = Data(#"{"switched_at":"\#(ISO8601DateFormatter().string(from: switchedAt))"}"#.utf8)
+        let parsed = try XCTUnwrap(AgentSnapshotPresenter.modelUpgradeSwitch(from: record))
+        XCTAssertEqual(parsed.timeIntervalSince1970, switchedAt.timeIntervalSince1970, accuracy: 1)
+        XCTAssertNil(AgentSnapshotPresenter.modelUpgradeSwitch(from: Data("{}".utf8)))
 
         var waiting = AgentSnapshot.empty
         waiting.state = .reconnecting
         waiting.currentModelID = "llama"
         waiting.lifecycleState = "catalog_incompatible"
         waiting.lifecycleReason = "autotune_model_cap_exceeded"
-        waiting.hardwareEvidenceSubmittedAt = parsed
+        waiting.modelUpgradeSwitchedAt = parsed
         XCTAssertEqual(AgentSnapshotPresenter.publicStatus(waiting).title, "Pending hardware verification")
         XCTAssertEqual(AgentSnapshotPresenter.short(waiting), "Pending")
 
-        // Past the window, or with no local submission, it is a failure again.
+        // Past the window, or with no upgrade switch, it is a failure again.
         var stale = waiting
-        stale.hardwareEvidenceSubmittedAt = Date().addingTimeInterval(-2 * AgentSnapshotPresenter.upgradeVerificationWindow)
+        stale.modelUpgradeSwitchedAt = Date().addingTimeInterval(-2 * AgentSnapshotPresenter.upgradeVerificationWindow)
         XCTAssertEqual(AgentSnapshotPresenter.publicStatus(stale).title, "Not eligible: admission evidence failed")
         var none = waiting
-        none.hardwareEvidenceSubmittedAt = nil
+        none.modelUpgradeSwitchedAt = nil
         XCTAssertEqual(AgentSnapshotPresenter.publicStatus(none).title, "Not eligible: admission evidence failed")
     }
 

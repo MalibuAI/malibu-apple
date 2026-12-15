@@ -1383,6 +1383,22 @@ extension AutotuneModelUpgradeTests {
         XCTAssertFalse(AutotuneModelUpgrade.evidenceRecentlySubmitted(nil, now: now))
     }
 
+    func testUpgradeSwitchMarksTheWaitAndANewRecommendationEndsIt() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(AutotuneModelUpgrade.upgradeAwaitingVerification(switchedAt: now.addingTimeInterval(-6 * 3_600), now: now))
+        XCTAssertFalse(AutotuneModelUpgrade.upgradeAwaitingVerification(switchedAt: now.addingTimeInterval(-25 * 3_600), now: now))
+        XCTAssertFalse(AutotuneModelUpgrade.upgradeAwaitingVerification(switchedAt: nil, now: now))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let marker = dir.appendingPathComponent("model-upgrade-switch.json")
+        try RecommendationStateStore.recordUpgradeSwitch(at: now, to: marker)
+        XCTAssertEqual(RecommendationStateStore.readUpgradeSwitch(from: marker), now)
+        RecommendationStateStore.clearUpgradeSwitch(at: marker)
+        XCTAssertNil(RecommendationStateStore.readUpgradeSwitch(from: marker))
+    }
+
     func testUnattendedTriggerIsSuppressedOnBattery() {
         XCTAssertEqual(AutotuneModelUpgrade.unattendedTriggerSuppression(
             donorMode: false, poolModelID: nil, autotuneCandidate: false,

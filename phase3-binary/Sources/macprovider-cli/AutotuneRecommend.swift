@@ -4541,6 +4541,34 @@ enum RecommendationStateStore {
             throw StoreError.ioFailure
         }
         try writePrivateFile(data, to: url)
+        // Every committed recommendation ends any earlier upgrade's wait; an
+        // upgrade that switches records a new one after this write.
+        if url == defaultURL {
+            clearUpgradeSwitch()
+        }
+    }
+
+    /// SPEC-023-R030 §9.5 item 5: written only after an R029 upgrade switched
+    /// models and its evidence was accepted or queued. Display only.
+    static var upgradeSwitchURL: URL {
+        defaultURL.deletingLastPathComponent().appendingPathComponent("model-upgrade-switch.json")
+    }
+
+    static func recordUpgradeSwitch(at date: Date, to url: URL = upgradeSwitchURL) throws {
+        try ensurePrivateParentDirectory(for: url, create: true)
+        let stamp = ISO8601DateFormatter.autotuneInternet.string(from: date)
+        try writePrivateFile(Data("{\"switched_at\":\"\(stamp)\"}".utf8), to: url)
+    }
+
+    static func clearUpgradeSwitch(at url: URL = upgradeSwitchURL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    static func readUpgradeSwitch(from url: URL = upgradeSwitchURL) -> Date? {
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let stamp = object["switched_at"] as? String else { return nil }
+        return ISO8601DateFormatter.autotuneInternet.date(from: stamp)
     }
 
     static func read(from url: URL = defaultURL) throws -> LastRecommendationState {

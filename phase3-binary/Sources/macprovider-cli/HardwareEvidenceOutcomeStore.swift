@@ -13,10 +13,10 @@ import Foundation
 ///
 /// This records the outcome locally so `malibu-cli doctor` can answer it
 /// afterwards. It is diagnostics only: nothing reads it back to make an
-/// admission or trust decision. Status display (and the app's choice to
-/// resubmit rather than fall back to a smaller model) reads it for one hour
-/// after a submission (SPEC-023-R030); a missing, stale, or unreadable
-/// record degrades to the failure display, never to a permissive default.
+/// admission, trust, or retry decision; an upgrade switch reads it once, to
+/// decide whether to record a display-only verification wait (SPEC-023-R030),
+/// so a missing, stale, or unreadable record degrades to "unknown" and never
+/// to a permissive default.
 struct HardwareEvidenceOutcome: Codable, Equatable, Sendable {
     /// `submitted`, `skipped`, `pending`, or `failed` — the submission case that occurred.
     let outcome: String

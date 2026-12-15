@@ -211,16 +211,26 @@ enum AutotuneModelUpgrade {
     static let serveFirstSweepDelay: TimeInterval = 24 * 60 * 60
     static let serveFirstFutureSkew: TimeInterval = 60 * 60
 
-    /// SPEC-023-R030 §9.5 item 5: within this window after a local evidence
-    /// submission, a cap refusal is shown as verification pending. Display
-    /// only; admission is the coordinator's.
-    static let upgradeVerificationWindow: TimeInterval = 60 * 60
+    /// SPEC-023-R030 §9.5 item 5: for this long after an upgrade switched
+    /// models, a cap refusal is shown as verification pending (operator
+    /// approval can take hours). Display only; admission is the
+    /// coordinator's. The app's twin is
+    /// `AgentSnapshotPresenter.upgradeVerificationWindow`.
+    static let upgradeVerificationWindow: TimeInterval = 24 * 60 * 60
+
+    static func upgradeAwaitingVerification(switchedAt: Date?, now: Date) -> Bool {
+        guard let switchedAt else { return false }
+        let age = now.timeIntervalSince(switchedAt)
+        return age >= -60 && age <= upgradeVerificationWindow
+    }
+
+    /// The evidence this run just submitted was accepted or queued.
 
     static func evidenceRecentlySubmitted(_ outcome: HardwareEvidenceOutcome?, now: Date) -> Bool {
         guard let outcome, outcome.outcome == "submitted" || outcome.outcome == "pending",
               let at = ISO8601DateFormatter.autotuneInternet.date(from: outcome.recordedAt) else { return false }
         let age = now.timeIntervalSince(at)
-        return age >= -60 && age <= upgradeVerificationWindow
+        return age >= -60 && age <= 60 * 60
     }
 
     /// True when a serve-first install still owes its full sweep and its

@@ -17,13 +17,14 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   passes the flag when the staged CLI supports it, unless
   `MACPROVIDER_CANDIDATE_MODELS` is set or `MACPROVIDER_SERVE_FIRST=0`. The
   owed sweep is the R029 upgrade: a `partial_sweep` recommendation that is
-  otherwise fresh becomes eligible 24 hours after its benchmark (no upgrade
-  run stops the provider before then, stale or not, and a recorded keep does
-  not skip it, though the stagger and daily retry still apply), and the
-  first upgrade run that commits its decision clears
-  the flag. The
-  unattended trigger, and the unattended run again before it downloads or
-  stops anything, skip on battery power (reason `on_battery`).
+  otherwise fresh becomes eligible 24 hours after the recommendation (the
+  unattended check stops nothing before then, stale or not; the re-tune
+  after `malibu-cli update` is not held; a recorded keep does not skip it,
+  though the stagger and daily retry still apply), and the first upgrade
+  run that commits its decision clears the flag. The unattended trigger,
+  and the unattended run again before its gate, skip on battery power
+  (reason `on_battery`). After an upgrade switch, a cap refusal reads as
+  verification pending for 24 hours (§9.5 item 5).
   Hardware evidence, `--freshness-check` and the §9 freshness rules are
   unchanged.
 - **v0.22.61 (2026-12-05)** — One-release intake. §16.3: a new key MAY be
@@ -3856,11 +3857,13 @@ A fresh install MUST NOT wait for the full paid-yield sweep before it serves.
    admission ceiling, the coordinator refuses the provider's hello with
    `autotune_model_cap_exceeded` until the new evidence is verified; the CLI
    treats that refusal as non-fatal and keeps reconnecting, as after any
-   R029 switch. For one hour after this Mac's own evidence submission was
-   accepted or queued, `malibu-cli status` and the app show that refusal as
-   hardware verification pending, and the app's retry resubmits evidence
-   instead of applying a smaller model; after that it reads as a failure,
-   as before. Reconnecting as soon as verification lands is a #2801
+   R029 switch. An upgrade that switched models with its evidence accepted
+   or queued records `model-upgrade-switch.json` (any later committed
+   recommendation removes it). For 24 hours after that switch,
+   `malibu-cli status` and the app show the refusal as hardware
+   verification pending, and the app's retry resubmits evidence instead of
+   applying a smaller model; retries do not extend the window. After that,
+   or without a recorded switch, it reads as a failure, as before. Reconnecting as soon as verification lands is a #2801
    follow-up.
 6. **Installer.** On the fresh path the installer passes `--serve-first`
    when the staged CLI's `autotune --help` lists it, unless

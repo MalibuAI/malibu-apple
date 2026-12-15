@@ -359,8 +359,8 @@ final class MalibuAgent: ObservableObject {
             await previous.value
         }
         guard !isShuttingDown, !Task.isCancelled else { return }
-        // A cap refusal right after this Mac submitted evidence for an
-        // upgrade is a wait: resubmit, never fall back to a smaller model.
+        // A cap refusal after an upgrade switched models is a wait:
+        // resubmit, never fall back to a smaller model.
         let pendingTrust = snapshot.lifecycleReason == "autotune_evidence_required"
             || AgentSnapshotPresenter.isAwaitingUpgradeVerification(snapshot)
         snapshot.hardwareVerificationRetryInProgress = true
@@ -923,12 +923,12 @@ final class MalibuAgent: ObservableObject {
             snapshot.lifecycleState = status.transitionState
             snapshot.lifecycleReason = status.transitionReason
             if status.transitionReason == "autotune_model_cap_exceeded" {
-                let url = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent(".config/macprovider/last-hardware-evidence.json")
-                snapshot.hardwareEvidenceSubmittedAt = (try? Data(contentsOf: url))
-                    .flatMap(AgentSnapshotPresenter.lastHardwareEvidenceSubmission(from:))
+                let url = ProviderPaths.current.configFile.deletingLastPathComponent()
+                    .appendingPathComponent("model-upgrade-switch.json")
+                snapshot.modelUpgradeSwitchedAt = (try? Data(contentsOf: url))
+                    .flatMap(AgentSnapshotPresenter.modelUpgradeSwitch(from:))
             } else {
-                snapshot.hardwareEvidenceSubmittedAt = nil
+                snapshot.modelUpgradeSwitchedAt = nil
             }
             snapshot.lifecycleAuthority = status.transitionAuthority
             snapshot.lifecycleWriter = status.transitionWriter

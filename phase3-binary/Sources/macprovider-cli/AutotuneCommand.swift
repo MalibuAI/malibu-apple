@@ -1802,6 +1802,16 @@ struct AutotuneCommand: AsyncParsableCommand {
                     }
                 } : nil
             )
+            // SPEC-023-R030 §9.5 item 5: a switch whose evidence was accepted
+            // or queued shows the coordinator's cap refusal as a wait.
+            if upgradeSwitching, configurationApplied,
+               AutotuneModelUpgrade.evidenceRecentlySubmitted(try? HardwareEvidenceOutcomeStore.read(), now: Date()) {
+                do {
+                    try RecommendationStateStore.recordUpgradeSwitch(at: Date())
+                } catch {
+                    FileHandle.standardError.write(Data("[warn] model_upgrade: could not record the switch: \(error)\n".utf8))
+                }
+            }
         } else {
             try applySelectedConfig?()
         }

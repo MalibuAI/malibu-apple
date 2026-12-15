@@ -78,6 +78,14 @@ struct OnboardingTimeline: Codable, Equatable {
         return true
     }
 
+    /// A new fresh setup replaces an earlier timeline, which belonged to
+    /// another setup on this Mac. The first time setup appeared is kept.
+    mutating func startNewSetup() -> Bool {
+        guard installStartedAt != nil else { return false }
+        self = OnboardingTimeline(appFirstOpenedAt: appFirstOpenedAt)
+        return true
+    }
+
     /// Every fresh install counts as an attempt until the first cent; the
     /// first one starts the clock.
     mutating func recordInstallStart(at now: Date) -> Bool {
@@ -158,6 +166,7 @@ final class OnboardingTimelineStore {
     }
 
     func recordAppOpened() { update { $0.recordAppOpened(at: $1) } }
+    func startNewSetup() { update { timeline, _ in timeline.startNewSetup() } }
     func recordInstallStart() { update { $0.recordInstallStart(at: $1) } }
     func recordModelLoaded() { update { $0.recordModelLoaded(at: $1) } }
     func recordSelfTestPassed() { update { $0.recordSelfTestPassed(at: $1) } }

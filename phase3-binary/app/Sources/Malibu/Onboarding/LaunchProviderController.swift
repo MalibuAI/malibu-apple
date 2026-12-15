@@ -14,6 +14,9 @@ final class LaunchProviderController: ObservableObject {
     /// #2801 KPI milestones the controller observes; the first $0.01 comes
     /// from the agent's earnings reads.
     enum SetupMilestone: Equatable {
+        /// A new fresh setup (no provider identity on this Mac): any earlier
+        /// timeline belongs to another setup and is replaced.
+        case newFreshSetup
         case installStarted
         case modelLoaded
         case selfTestPassed
@@ -152,6 +155,7 @@ final class LaunchProviderController: ObservableObject {
                 recordMilestone: { milestone in
                     let store = OnboardingTimelineStore.shared
                     switch milestone {
+                    case .newFreshSetup: store.startNewSetup()
                     case .installStarted: store.recordInstallStart()
                     case .modelLoaded: store.recordModelLoaded()
                     case .selfTestPassed: store.recordSelfTestPassed()
@@ -229,11 +233,16 @@ final class LaunchProviderController: ObservableObject {
                 await launchViaCLIInstall(referralCode: nil, replacingIncumbentProvider: false)
                 return
             }
+            // No identity at all: a new setup (a failed earlier attempt
+            // always leaves its identity in config). An identity with an
+            // unfinished measured setup: a later attempt of that setup.
+            let identityConfigured = dependencies.providerIdentityConfigured()
+            let startsNewSetup = !identityConfigured && !measuringFreshSetup
             await launchViaCLIInstall(
                 referralCode: referralCode,
                 replacingIncumbentProvider: false,
-                freshSetup: !dependencies.providerIdentityConfigured()
-                    || dependencies.unfinishedFreshSetupRecorded()
+                freshSetup: !identityConfigured || dependencies.unfinishedFreshSetupRecorded(),
+                startsNewFreshSetup: startsNewSetup
             )
             return
         }
@@ -357,7 +366,8 @@ final class LaunchProviderController: ObservableObject {
         referralCode: String?,
         replacingIncumbentProvider: Bool,
         repairExistingInstall: Bool = false,
-        freshSetup: Bool = false
+        freshSetup: Bool = false,
+        startsNewFreshSetup: Bool = false
     ) async {
         beginInstallProgressWatch()
         defer { endInstallProgressWatch() }
@@ -370,6 +380,9 @@ final class LaunchProviderController: ObservableObject {
             // and takes the incumbent path, but it is the same setup.
             measuringFreshSetup = measuringFreshSetup || freshSetup
             if measuringFreshSetup && !repairExistingInstall {
+                if startsNewFreshSetup {
+                    dependencies.recordMilestone(.newFreshSetup)
+                }
                 dependencies.recordMilestone(.installStarted)
             }
             await registerLoginItemAtInstallStart()

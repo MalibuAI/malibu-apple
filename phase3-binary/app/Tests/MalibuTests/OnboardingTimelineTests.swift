@@ -88,6 +88,27 @@ final class OnboardingTimelineTests: XCTestCase {
         XCTAssertNil(timeline.firstCentEarnedAt)
     }
 
+    /// A second fresh setup after one that loaded but never earned starts
+    /// its own timeline; only the first time setup appeared is kept.
+    func testANewFreshSetupReplacesAnEarlierTimeline() {
+        var timeline = started()
+        _ = timeline.recordAppOpened(at: start.addingTimeInterval(-40))
+        _ = timeline.recordSelfTestPassed(at: start.addingTimeInterval(100))
+        let later = start.addingTimeInterval(7 * 86_400)
+
+        XCTAssertTrue(timeline.startNewSetup())
+        XCTAssertEqual(timeline, OnboardingTimeline(appFirstOpenedAt: start.addingTimeInterval(-40)))
+        XCTAssertTrue(timeline.recordInstallStart(at: later))
+        XCTAssertTrue(timeline.recordModelLoaded(at: later.addingTimeInterval(60)))
+        XCTAssertEqual(timeline.installAttempts, 1)
+        XCTAssertEqual(timeline.seconds(to: .modelLoaded), 60)
+        XCTAssertTrue(timeline.recordEarnings(lifetimeUSDC: 0.01, lastPaidJobAt: later.addingTimeInterval(120), at: later.addingTimeInterval(130)))
+        XCTAssertEqual(timeline.seconds(to: .firstCentEarned), 130)
+
+        var empty = OnboardingTimeline()
+        XCTAssertFalse(empty.startNewSetup())
+    }
+
     @MainActor
     func testTheStoreKeepsTheTimelineAcrossLaunchesAndHoldsOnlyDates() throws {
         let directory = FileManager.default.temporaryDirectory

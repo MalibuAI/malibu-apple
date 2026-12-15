@@ -638,7 +638,7 @@ final class LaunchProviderControllerTests: XCTestCase {
 
         await controller.launch()
 
-        XCTAssertEqual(milestones, [.installStarted, .modelLoaded, .selfTestPassed])
+        XCTAssertEqual(milestones, [.newFreshSetup, .installStarted, .modelLoaded, .selfTestPassed])
     }
 
     func testAFailedModelTestRecordsNoFirstRequest() async {
@@ -652,7 +652,7 @@ final class LaunchProviderControllerTests: XCTestCase {
 
         await controller.launch()
 
-        XCTAssertEqual(milestones, [.installStarted, .modelLoaded])
+        XCTAssertEqual(milestones, [.newFreshSetup, .installStarted, .modelLoaded])
     }
 
     /// A fresh setup that fails after the provider was configured is retried
@@ -660,11 +660,11 @@ final class LaunchProviderControllerTests: XCTestCase {
     func testARetryAfterAPartialFreshInstallIsStillMeasured() async {
         // The provider is running by the retry: Malibu reconnects to it.
         let running = await retriedFreshSetup(providerRunningAtRetry: true)
-        XCTAssertEqual(running, [.installStarted, .modelLoaded, .selfTestPassed])
+        XCTAssertEqual(running, [.newFreshSetup, .installStarted, .modelLoaded, .selfTestPassed])
         // Not running: the retry reinstalls through the incumbent path and
         // counts as a second attempt.
         let stopped = await retriedFreshSetup(providerRunningAtRetry: false)
-        XCTAssertEqual(stopped, [.installStarted, .installStarted, .modelLoaded, .selfTestPassed])
+        XCTAssertEqual(stopped, [.newFreshSetup, .installStarted, .installStarted, .modelLoaded, .selfTestPassed])
     }
 
     private func retriedFreshSetup(providerRunningAtRetry: Bool) async -> [LaunchProviderController.SetupMilestone] {

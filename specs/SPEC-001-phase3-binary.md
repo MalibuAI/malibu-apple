@@ -6,20 +6,23 @@
 serve that joins the network (has a coordinator client; the hold can start
 before the session opens) holds buyer serving while the Mac runs on
 battery (`pause_on_battery`, default true; env
-`MACPROVIDER_PAUSE_ON_BATTERY`). The power source is read every 10 s; two
-consecutive battery reads (one at boot) drain in-flight buyer work as an
-operator pause does, set the same pause fence, publish `unavailable` with
-reason `on_battery` and drop the keep-awake assertion. The first external
+`MACPROVIDER_PAUSE_ON_BATTERY`). The power source is read every 10 s;
+two consecutive battery reads (one at boot) set the operator pause fence at
+once (no new buyer work; local work is still admitted once the drain ends),
+publish `draining` with reason `on_battery_draining`, and let buyer work
+already in flight finish with no drain timeout. Once drained the provider
+publishes `unavailable` with reason `on_battery` and drops the keep-awake
+assertion. The first external
 power read clears the hold and re-registers, as an operator resume does. An
 unknown power source changes nothing, but three unknown reads in a row end a
-hold. A refused hold (drain timeout, operator pause still draining, update in
-flight or pending commit) is retried after five ticks. No update starts while
-held; the recommendation is kept for the next pass. The hold is held in memory only: it is
+hold. A refused hold (operator pause still draining, update in flight or
+pending commit, process exiting) is retried after five ticks. No update starts while
+held; power return re-registers and the coordinator offers it again. The hold is held in memory only: it is
 never written to the lifecycle state, so a restart starts unheld and reads the
 power source again. It never lifts an operator pause, and an operator resume
 does not lift it. Local requests are admitted while held, but not during the
-drain (R011 item 4). New wire reasons: `on_battery_draining`, `on_battery`,
-`on_battery_drain_timeout` and `power_restored`. A session accepted while held
+drain (R011 item 4). New wire reasons: `on_battery_draining`, `on_battery` and
+`power_restored`. A session accepted while held
 skips the serving-proof boundary until power returns, like a paused one; the
 lifecycle record is not changed by a hold. `/v1/status` gains `battery_hold`;
 the watchdog (standalone and installer copies) does not treat a held provider
@@ -2957,6 +2960,9 @@ engine path:
    provider or one with no loaded model (other than one released for an
    operator pause) MUST reject new local work with the same 503
    `provider_paused` a buyer gets.
+   A battery hold (#2801, `pause_on_battery`) uses the same fence: it is set
+   before the drain, the drain waits for network work with no timeout and
+   leaves local work running, and the model is not released for it.
    A coordinator-initiated drain leaves admitted local work running. A runtime
    (warm-swap) drain preempts admitted local work. Process-exit
    and update drains MUST preempt admitted local work, settle queued local

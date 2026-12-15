@@ -661,6 +661,7 @@ final class CoordinatorClientTests: XCTestCase {
 
         let held = await client.holdForBattery()
         XCTAssertEqual(held, .accepted)
+        await client.waitForBatteryDrainForTest()
         let heldSnapshot = await status.snapshot()
         XCTAssertEqual(heldSnapshot.status, .unavailable)
         let heldBattery = await status.batteryHold
@@ -691,6 +692,40 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(updates, ["draining:on_battery_draining", "unavailable:on_battery", "ready:power_restored"])
     }
 
+    func testBatteryHoldIsRefusedWhileAPauseDrainsAndWhileExiting() async throws {
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 2)
+        )
+        let markerHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markerHome) }
+        let client = try await makeClient(
+            status: status, recorder: CoordinatorFrameRecorder(), drainTimeoutSeconds: 30,
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+        )
+        let inFlightCandidate = await status.beginRequestIfAccepting(requestID: "in-flight")
+        let inFlight = try XCTUnwrap(inFlightCandidate)
+        let pause = Task { await client.pauseByOperator() }
+        var draining = false
+        for _ in 0..<200 {
+            if await status.snapshot().status == .draining { draining = true; break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(draining)
+        let refused = await client.holdForBattery()
+        XCTAssertEqual(refused, .rejected("operator_pause_in_progress"))
+        let heldWhileDraining = await status.batteryHold
+        XCTAssertFalse(heldWhileDraining)
+        await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
+        let paused = await pause.value
+        XCTAssertEqual(paused, .accepted)
+        _ = await client.resumeByOperator()
+
+        await client.beginSignalShutdown()
+        let exiting = await client.holdForBattery()
+        XCTAssertEqual(exiting, .rejected("shutting_down"))
+    }
+
     func testBatteryHoldAndOperatorPauseNeverLiftEachOther() async throws {
         let status = ProviderStatus(
             modelID: "model-a", modelLoaded: true,
@@ -705,6 +740,7 @@ final class CoordinatorClientTests: XCTestCase {
 
         // Battery first, then the operator pauses; power back keeps the pause.
         _ = await client.holdForBattery()
+        await client.waitForBatteryDrainForTest()
         let paused = await client.pauseByOperator()
         XCTAssertEqual(paused, .accepted)
         await client.releaseBatteryHold()
@@ -13333,13 +13369,28 @@ final class CoordinatorClientTests: XCTestCase {
             providerStatus: status,
             attestationGenerator: StaticAttestationGenerator(token: nil),
             sleepAssertionFactory: { spy.make() },
-            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome)
+            autoupdateMarkerStore: AutoUpdateMarkerStore(homeDirectory: markerHome),
+            lifecycleStateStore: ProviderLifecycleStateStore(
+                url: markerHome.appendingPathComponent("lifecycle", isDirectory: true).appendingPathComponent("state-v1.json")
+            ),
+            operatorResumeLeaseStore: ProviderLifecycleLeaseStore(
+                url: markerHome.appendingPathComponent("operator-resume-lease.json")
+            )
         ))
         await client.setSleepAssertionDesiredForTest(true)
 
+        // In-flight buyer work keeps the Mac awake until it finishes.
+        let inFlightCandidate = await status.beginRequestIfAccepting(requestID: "in-flight")
+        let inFlight = try XCTUnwrap(inFlightCandidate)
         let result = await client.holdForBattery()
         XCTAssertEqual(result, .accepted)
+        let refused = await status.beginRequestIfAccepting(requestID: "new-buyer")
+        XCTAssertNil(refused, "the fence goes up before the drain")
         var held = await client.sleepAssertionIsHeldForTest()
+        XCTAssertTrue(held, "keep-awake stays while buyer work is in flight")
+        await status.finishRequest(startedAt: inFlight, completion: nil, failed: false, requestID: "in-flight")
+        await client.waitForBatteryDrainForTest()
+        held = await client.sleepAssertionIsHeldForTest()
         XCTAssertFalse(held, "a drained battery hold lets the Mac sleep")
 
         // An operator pause and resume under the hold keep the Mac free to sleep.

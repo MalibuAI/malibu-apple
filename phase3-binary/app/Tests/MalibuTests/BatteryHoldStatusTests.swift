@@ -37,6 +37,23 @@ final class BatteryHoldStatusTests: XCTestCase {
         XCTAssertNotEqual(AgentSnapshotPresenter.publicStatus(snapshot).title, "Paused on battery")
     }
 
+    func testAnAttentionFindingOutranksBatteryHoldOnEverySurface() {
+        var snapshot = batteryHeldSnapshot()
+        snapshot.diagnosticFindings = [
+            ProviderDiagnosticFinding(
+                signatureID: .credentialStoreUnavailable,
+                source: .status,
+                userMessage: "Saved provider access is locked.",
+                evidence: "credential_state=unavailable",
+                observedAt: Date()
+            )
+        ]
+        XCTAssertEqual(AgentSnapshotPresenter.consolidatedStatus(snapshot).tone, .attention)
+        XCTAssertEqual(AgentSnapshotPresenter.statusPill(snapshot).label, "Needs attention")
+        XCTAssertNotEqual(AgentSnapshotPresenter.publicStatus(snapshot).title, "Paused on battery")
+        XCTAssertNotEqual(MenuBarPresentation.statusLine(snapshot, localOnly: false), "Paused on battery")
+    }
+
     func testBatteryHoldCopyHasNoDashes() {
         for text in [AgentSnapshotPresenter.batteryHoldTitle, AgentSnapshotPresenter.batteryHoldDetail] {
             XCTAssertFalse(text.contains("\u{2014}"), text)

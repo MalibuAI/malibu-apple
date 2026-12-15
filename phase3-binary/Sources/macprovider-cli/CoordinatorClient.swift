@@ -917,7 +917,11 @@ actor CoordinatorClient {
     /// It uses the operator pause's drain and fence but is never written to
     /// the lifecycle state, so a restart or a return to power ends it.
     private(set) var batteryHold = false
-    private var batteryHoldInProgress = false
+    /// The background drain of a battery hold (finishBatteryDrain()).
+    private var batteryDrainTask: Task<Void, Never>?
+    /// Power returned while an operator pause was draining: if that pause
+    /// fails, re-register rather than publish ready on the held session.
+    private var reregisterIfOperatorPauseFails = false
     /// Buyer serving is held, by the operator or by a battery hold.
     private var servingHeld: Bool { operatorPaused || batteryHold }
     /// The wire reason for a held provider; the operator's pause names itself first.
@@ -7484,12 +7488,10 @@ actor CoordinatorClient {
         }
 
         guard await providerStatus.waitUntilDrained(timeoutSeconds: drainTimeoutSeconds) else {
-            // A battery hold draining alongside owns the state now; a held
-            // battery fence keeps this reset at unavailable.
-            if !batteryHoldInProgress {
-                await setLocalReady(reason: "operator_pause_drain_timeout")
-                try? await sendStateUpdate(state: nil, reason: "operator_pause_drain_timeout")
-            }
+            // A battery hold's fence keeps this reset at unavailable.
+            await setLocalReady(reason: "operator_pause_drain_timeout")
+            try? await sendStateUpdate(state: nil, reason: "operator_pause_drain_timeout")
+            reregisterAfterFailedOperatorPauseIfNeeded()
             return .rejected("drain_timeout")
         }
 
@@ -7504,14 +7506,14 @@ actor CoordinatorClient {
                 operatorPaused: true
             )
         } catch {
-            if !batteryHoldInProgress {
-                await setLocalReady(reason: "operator_pause_persistence_failed")
-                try? await sendStateUpdate(state: nil, reason: "operator_pause_persistence_failed")
-            }
+            await setLocalReady(reason: "operator_pause_persistence_failed")
+            try? await sendStateUpdate(state: nil, reason: "operator_pause_persistence_failed")
+            reregisterAfterFailedOperatorPauseIfNeeded()
             return .rejected("lifecycle_state_persistence_failed")
         }
 
         operatorPaused = true
+        reregisterIfOperatorPauseFails = false
         // A paused provider is fenced from buyer work and is not serving, so it
         // must be allowed to sleep: drop the keep-awake assertion until resume.
         setSleepAssertionDesired(false)
@@ -7525,60 +7527,76 @@ actor CoordinatorClient {
         return .accepted
     }
 
-    /// #2801 step 4: hold buyer serving while on battery. Drains in-flight
-    /// buyer work like an operator pause, then fences routing and drops the
-    /// keep-awake assertion. Nothing is persisted. A drain timeout reopens
-    /// serving and is retried by the caller.
+    /// #2801 step 4: hold buyer serving while on battery. The pause fence goes
+    /// up at once, so no new buyer work is admitted, and buyer work already in
+    /// flight finishes in a background drain with no timeout; only then is the
+    /// keep-awake assertion dropped. Nothing is persisted. Refused (and retried
+    /// by the caller) while an operator pause drains, an update is in flight
+    /// or waits to commit, or the process exits.
     func holdForBattery() async -> ProviderControlCommandResult {
         // An exiting process owns its own drain (drainForExit).
         guard !stopped, !signalShutdownStarted else { return .rejected("shutting_down") }
         if batteryHold { return .accepted }
-        if batteryHoldInProgress { return .rejected("battery_hold_in_progress") }
         // An operator pause still draining may fail and reopen serving; let
         // it settle, the next battery read retries.
         if operatorPauseInProgress { return .rejected("operator_pause_in_progress") }
         // An update in flight restarts the process, and a pending update
         // commits only on serving proof: serve until it commits, then hold.
-        if autoupdateInFlightOrPending() { return .rejected("autoupdate_pending") }
+        if autoupdateInFlightOrPendingForBatteryHold() { return .rejected("autoupdate_pending") }
+        batteryHold = true
+        await providerStatus.setBatteryHold(true)
         if operatorPaused {
-            // Already fenced by the operator.
-            batteryHold = true
-            await providerStatus.setBatteryHold(true)
+            // Already fenced, drained and free to sleep by the operator's pause.
             return .accepted
         }
-        batteryHoldInProgress = true
-        defer { batteryHoldInProgress = false }
+        await providerStatus.setOperatorPauseFence(true)
         await providerStatus.setState(.draining, reason: "on_battery_draining")
         do {
             try await sendStateUpdate(state: nil, reason: "on_battery_draining")
         } catch {
             webSocket?.cancel(with: .goingAway, reason: nil)
         }
-        guard await providerStatus.waitUntilDrained(timeoutSeconds: drainTimeoutSeconds) else {
-            // An operator pause that began during this drain owns the state now.
-            if !operatorPauseInProgress {
-                await setLocalReady(reason: "on_battery_drain_timeout")
-                try? await sendStateUpdate(state: nil, reason: "on_battery_drain_timeout")
-            }
-            return .rejected("drain_timeout")
+        batteryDrainTask?.cancel()
+        batteryDrainTask = Task { [weak self] in await self?.finishBatteryDrain() }
+        return .accepted
+    }
+
+    /// Waits for in-flight work to finish under the battery fence, then lets
+    /// the Mac sleep. Ends early when power returns or the process exits.
+    private func finishBatteryDrain() async {
+        while batteryHold, !stopped, !signalShutdownStarted, !Task.isCancelled {
+            if await providerStatus.waitUntilDrained(timeoutSeconds: drainTimeoutSeconds, cancellationAware: true) { break }
         }
-        batteryHold = true
-        if operatorPaused {
-            // The operator paused during the drain and owns the fence now.
-            await providerStatus.setBatteryHold(true)
-            return .accepted
+        guard batteryHold, !stopped, !signalShutdownStarted, !Task.isCancelled else { return }
+        if !operatorPaused {
+            // Drained: let the Mac sleep, as a paused provider may.
+            setSleepAssertionDesired(false)
         }
-        // Drained: let the Mac sleep, as a paused provider may.
-        setSleepAssertionDesired(false)
-        await providerStatus.setBatteryHold(true)
-        await providerStatus.setOperatorPauseFence(true)
-        await providerStatus.setState(.unavailable, reason: "on_battery")
+        await providerStatus.setState(.unavailable, reason: servingHoldReason)
         do {
-            try await sendStateUpdate(state: nil, reason: "on_battery")
+            try await sendStateUpdate(state: nil, reason: servingHoldReason)
         } catch {
             webSocket?.cancel(with: .goingAway, reason: nil)
         }
-        return .accepted
+    }
+
+    func waitForBatteryDrainForTest() async {
+        await batteryDrainTask?.value
+    }
+
+    /// Like autoupdateInFlightOrPending(), but an unreadable marker does not
+    /// count: startup recovery handles it, and it must not keep a battery
+    /// Mac awake for the life of the process.
+    private func autoupdateInFlightOrPendingForBatteryHold() -> Bool {
+        if coordinatorRecommendationInFlightIdentity != nil { return true }
+        return ((try? autoupdateMarkerStore.readPending()) ?? nil) != nil
+    }
+
+    private func reregisterAfterFailedOperatorPauseIfNeeded() {
+        guard reregisterIfOperatorPauseFails else { return }
+        reregisterIfOperatorPauseFails = false
+        guard !servingHeld, coordinatorSessionAccepted else { return }
+        closeWebSocketAfterKeepaliveFailure()
     }
 
     /// The operator's own pause, apart from a battery hold sharing its fence.
@@ -7589,13 +7607,19 @@ actor CoordinatorClient {
     func releaseBatteryHold() async {
         guard batteryHold, !stopped, !signalShutdownStarted else { return }
         batteryHold = false
+        batteryDrainTask?.cancel()
+        batteryDrainTask = nil
         await providerStatus.setBatteryHold(false)
         guard !operatorPaused else { return }
         await providerStatus.setOperatorPauseFence(false)
         setSleepAssertionDesired(true)
         // An operator pause still draining owns the state: it fences on
-        // success (dropping keep-awake again) or reopens serving on failure.
-        if operatorPauseInProgress { return }
+        // success (dropping keep-awake again) or reopens serving on failure,
+        // through a fresh registration since the coordinator saw the hold.
+        if operatorPauseInProgress {
+            reregisterIfOperatorPauseFails = true
+            return
+        }
         await setLocalReady(reason: "power_restored")
         do {
             try await sendStateUpdate(state: nil, reason: "power_restored")
@@ -7793,9 +7817,6 @@ actor CoordinatorClient {
         // SPEC-001-R011: an update drain that did not end the process
         // reopens local admission.
         await providerStatus.reopenLocalAdmission()
-        // #2801 step 4: a battery drain in progress owns the serving state; it
-        // fences when drained or reopens itself on timeout.
-        if batteryHoldInProgress { return }
         if servingHeld {
             await providerStatus.setState(.unavailable, reason: servingHoldReason)
         } else {
@@ -7815,9 +7836,8 @@ actor CoordinatorClient {
         }
         let normalized = parsed.normalized
         if batteryHold {
-            // #2801 step 4: no update work on battery. Keep the recommendation
-            // for re-observation; power return re-registers and offers it again.
-            currentCoordinatorRecommendation = recommended
+            // #2801 step 4: no update work on battery. Power return
+            // re-registers, and the coordinator offers the recommendation again.
             return
         }
         let trust = currentAutoupdateTrustState()
@@ -10572,7 +10592,7 @@ actor CoordinatorClient {
         ))
         // An update drain or an operator-pause drain in progress owns the
         // state; only the fence is lowered then.
-        if reopen, !autoupdateInFlightOrPending(), !operatorPauseInProgress, !batteryHoldInProgress {
+        if reopen, !autoupdateInFlightOrPending(), !operatorPauseInProgress {
             await setReadyUnlessOperatorPaused(reason: "native_mtp_admission_restart_abandoned")
             try? await sendStateUpdate(state: nil, reason: "native_mtp_admission_restart_abandoned")
         }

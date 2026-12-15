@@ -7,11 +7,10 @@ import Foundation
 /// (drain, fence, allow sleep); the first external read releases the hold.
 /// An unknown read (a desktop Mac, or a failed read) changes nothing, but
 /// `unknownReadsToRelease` of them in a row end a hold, so a power source
-/// that stops reporting cannot hold serving forever. A refused hold (a
-/// drain timeout, a pause or update in progress) waits `retryBackoffTicks`
-/// ticks before the next try, so a long buyer stream is not drained and
-/// reopened every tick. The hold lives only in memory: a restart starts
-/// unheld and reads again.
+/// that stops reporting cannot hold serving forever. A refused hold (an
+/// operator pause still draining, an update in flight or pending commit)
+/// waits `retryBackoffTicks` ticks before the next try. The hold lives only
+/// in memory: a restart starts unheld and reads again.
 actor BatteryServingHold {
     struct Target: Sendable {
         let hold: @Sendable () async -> ProviderControlCommandResult

@@ -17,7 +17,6 @@ enum MenuBarPresentation {
         let status = AgentSnapshotPresenter.consolidatedStatus(snapshot)
         guard status.phase == .needsAttention,
               snapshot.state != .paused,
-              pill.label != AgentSnapshotPresenter.batteryHoldTitle,
               !AgentSnapshotPresenter.isAwaitingFirstStatus(snapshot),
               status.label != pill.label else { return pill.label }
         return "\(pill.label) · \(status.label)"

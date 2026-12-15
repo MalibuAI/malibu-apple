@@ -748,14 +748,14 @@ final class MalibuAgent: ObservableObject {
         let deadline = Date().addingTimeInterval(max(1, timeout))
         let pollInterval: TimeInterval = 2
         while Date() < deadline {
-            if await InstalledProviderMonitor.isHealthy(port: port) {
+            if await InstalledProviderMonitor.isHealthyOrHeldOnBattery(port: port) {
                 monitorsLaunchdProvider = true
                 providerStartFailure = nil
                 await applyProviderSnapshot(port: port)
                 await refreshAdmissionIdentityRecoveryDiagnosis()
                 await attachInstalledProviderControlIfAvailable()
                 scheduleAppAttestEnrollment()
-                return snapshot.state == .serving
+                return snapshot.state == .serving || snapshot.batteryHold
             }
             if let failure = diagnosedProviderFailure() {
                 providerStartFailure = failure

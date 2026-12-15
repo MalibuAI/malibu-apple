@@ -26,6 +26,10 @@ final class LaunchProviderController: ObservableObject {
     @Published private(set) var installLogLines: [String] = []
     @Published private(set) var installProgress: CLIInstallRunner.InstallProgress?
     @Published private(set) var installStartedAt: Date?
+    /// The model download's total size as the installer printed it (#2801
+    /// step 6). With serve-first this is the starting model; nil when the
+    /// installer printed no size (for example, the model was already here).
+    @Published private(set) var startingModelDownloadBytes: Double?
     @Published var referralInput = ""
     @Published private(set) var referralInputAvailable = false
     @Published private(set) var referralAvailabilityChecked = false
@@ -35,6 +39,9 @@ final class LaunchProviderController: ObservableObject {
     private let replacementConfirmed: Bool
     private let repairExistingInstall: Bool
     private let dependencies: Dependencies
+    /// Set once this setup has asked for the login item, so a passive attach
+    /// registers it at Live and a user-started setup is not asked twice.
+    private var loginItemRegisteredForSetup = false
 
     struct Dependencies {
         var localInstallSucceeded: @MainActor () async -> Bool
@@ -285,7 +292,9 @@ final class LaunchProviderController: ObservableObject {
             return
         }
         guard await dependencies.localInstallSucceeded() else { return }
-        await finalizeExistingInstall(logLine: "Background provider is already running locally.")
+        // Opening the window is not a request to set up: register the login
+        // item only once this finds the provider live.
+        await finalizeExistingInstall(logLine: "Background provider is already running locally.", userStarted: false)
     }
 
     private func launchViaCLIInstall(
@@ -338,10 +347,12 @@ final class LaunchProviderController: ObservableObject {
         }
     }
 
-    private func finalizeExistingInstall(logLine: String) async {
+    private func finalizeExistingInstall(logLine: String, userStarted: Bool = true) async {
         installLogLines = [logLine]
         guard !Task.isCancelled else { return }
-        await registerLoginItemAtInstallStart()
+        if userStarted {
+            await registerLoginItemAtInstallStart()
+        }
         if await dependencies.appIdentityConfigured() {
             await finalizeInstall()
             return
@@ -394,13 +405,23 @@ final class LaunchProviderController: ObservableObject {
             }
             let model = dependencies.loadedModel() ?? dependencies.readConfigModel() ?? "installed"
             stage = .testingModel(model: model)
-            if case let .failed(reason) = await dependencies.testLoadedModel() {
+            switch await dependencies.testLoadedModel() {
+            case .passed:
+                break
+            case .providerOutdated:
+                // An older provider cannot take a local test request; it goes
+                // live as before step 6 and Malibu offers the update.
+                installLogLines.append(OnboardingCopy.selfTestSkippedOutdated)
+            case let .failed(reason):
                 stage = .failed(
                     stage: "selfTest",
                     retryable: true,
-                    message: OnboardingCopy.selfTestFailed(model: model, reason: reason)
+                    message: OnboardingCopy.selfTestFailed(model: model, reason: LogTailBuffer.redacted(reason))
                 )
                 return
+            }
+            if !loginItemRegisteredForSetup {
+                await registerLoginItemAtInstallStart()
             }
             stage = .live(model: dependencies.loadedModel() ?? model, tier: .provisional)
         } catch {
@@ -413,6 +434,7 @@ final class LaunchProviderController: ObservableObject {
     /// refusal (for example, Login Items turned off for Malibu) does not
     /// block setup; it is noted in the install log.
     private func registerLoginItemAtInstallStart() async {
+        loginItemRegisteredForSetup = true
         do {
             try await dependencies.registerLoginItem()
         } catch {
@@ -488,7 +510,7 @@ final class LaunchProviderController: ObservableObject {
             if Task.isCancelled {
                 return false
             }
-            if await InstalledProviderMonitor.isHealthy(port: port) {
+            if await InstalledProviderMonitor.isHealthyOrHeldOnBattery(port: port) {
                 return true
             }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -561,6 +583,9 @@ final class LaunchProviderController: ObservableObject {
                 let next = await CLIInstallRunner.ActivityMonitor.snapshot(logLines: logLines)
                 guard !Task.isCancelled else { return }
                 self.installProgress = next
+                if let total = next.downloadTotalBytes, total > 0 {
+                    self.startingModelDownloadBytes = total
+                }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }

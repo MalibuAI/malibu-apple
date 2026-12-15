@@ -589,6 +589,33 @@ final class LaunchProviderControllerTests: XCTestCase {
         XCTAssertEqual(controller.stage, .live(model: harness.configModel, tier: .provisional))
     }
 
+    func testAnOutdatedProviderGoesLiveWithoutATestRequest() async {
+        let harness = Harness()
+        var dependencies = harness.dependencies()
+        dependencies.testLoadedModel = { .providerOutdated }
+        let controller = LaunchProviderController(dependencies: dependencies)
+        controller.referralInput = "MAL1-S-key_1-issuer_1-" + String(repeating: "A", count: 26)
+
+        await controller.launch()
+
+        XCTAssertEqual(controller.stage, .live(model: harness.configModel, tier: .provisional))
+        XCTAssertTrue(controller.installLogLines.contains(OnboardingCopy.selfTestSkippedOutdated))
+    }
+
+    /// Opening the window on a running provider is not a setup request: the
+    /// login item is registered once it is found live, not before.
+    func testPassiveAttachRegistersTheLoginItemOnlyWhenLive() async {
+        let harness = Harness()
+        harness.localInstallSucceeded = true
+        harness.appIdentityConfigured = true
+        harness.attachHealthy = false
+        let controller = freshController(harness)
+
+        await controller.refreshFromExistingInstall()
+
+        XCTAssertEqual(harness.loginItemRegistrations, 0)
+    }
+
     private func freshController(
         _ harness: Harness,
         replacementConfirmed: Bool = false

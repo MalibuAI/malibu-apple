@@ -45,6 +45,9 @@ enum OnboardingCopy {
         "The provider started, but a test request to \(model) did not complete. \(reason)"
     }
 
+    static let selfTestSkippedOutdated = "This provider software is too old for a local test request; Malibu marked it live without one. Update provider software from Malibu."
+    static let selfTestOpenAnyway = "Open Malibu"
+
     static func loginItemNotAdded(_ reason: String) -> String {
         "Malibu could not add itself to Login Items, so it will not reopen after a restart: \(reason)"
     }
@@ -52,23 +55,26 @@ enum OnboardingCopy {
     /// The Earn path's starting point (#2801 step 6): the Mac's memory and the
     /// rule the installer uses, before any model is known.
     static func earnStartingModelLine(ramGB: Int) -> String {
-        "This Mac has \(ramGB) GB of memory. Malibu starts with the smallest paid model that fits and checks larger ones later in the background."
+        "This Mac has \(ramGB) GB of memory. Malibu starts serving a paid model that fits and checks larger ones later in the background."
     }
 
-    /// The starting model with its fit and download size from the signed
-    /// catalog, when the catalog has its row (#2801 step 6).
-    static func startingModelLine(model: String, rows: [MalibuModelRow], ramGB: Int) -> String {
+    /// The starting model with its RAM fit from the signed catalog, when the
+    /// catalog has its row, and the download size the installer printed for
+    /// it (#2801 step 6).
+    static func startingModelLine(
+        model: String,
+        rows: [MalibuModelRow],
+        ramGB: Int,
+        downloadBytes: Double?
+    ) -> String {
         let row = rows.first { $0.id == model || $0.displayID == model || $0.warmLoadModelID == model }
         var parts = ["\(liveDetailPrefix) \(model)"]
-        switch row?.fit {
-        case "fits": parts.append("Fits this Mac (\(ramGB) GB)")
-        case "tight": parts.append("Tight fit on this Mac (\(ramGB) GB)")
-        default: break
+        if row?.fit == "fits" {
+            parts.append("Fits this Mac (\(ramGB) GB)")
         }
-        let bytes = row?.downloadTransaction?.estimatedBytes ?? 0
-        let gigabytes = bytes > 0 ? Double(bytes) / 1_073_741_824 : row?.estimatedGB
-        if let gigabytes, gigabytes > 0 {
-            parts.append("\(gigabytes.formatted(.number.precision(.fractionLength(1)))) GB")
+        if let downloadBytes, downloadBytes > 0 {
+            let gigabytes = (downloadBytes / 1_073_741_824).formatted(.number.precision(.fractionLength(1)))
+            parts.append("\(gigabytes) GB download")
         }
         return parts.joined(separator: " · ") + "."
     }
@@ -275,7 +281,8 @@ private struct OnboardingRootView: View {
                     detail: OnboardingCopy.startingModelLine(
                         model: model,
                         rows: models.rows,
-                        ramGB: LocalStarterModel.currentMacRAMGB()
+                        ramGB: LocalStarterModel.currentMacRAMGB(),
+                        downloadBytes: controller.startingModelDownloadBytes
                     )
                 ) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -284,7 +291,7 @@ private struct OnboardingRootView: View {
                     // The installed CLI's signed catalog gives the fit and size.
                     .task(id: model) {
                         await models.refresh(
-                            currentModelID: model,
+                            currentModelID: agent.snapshot.currentModelID,
                             peer: MalibuModelPeerEvidence(snapshot: agent.snapshot),
                             background: true
                         )
@@ -305,6 +312,11 @@ private struct OnboardingRootView: View {
                     }
                     if retryable {
                         launchButton(title: "Retry")
+                    }
+                    if stage == "selfTest" {
+                        // The provider is installed and attached; the Mac
+                        // is usable while the model test is retried later.
+                        Button(OnboardingCopy.selfTestOpenAnyway) { onDone() }
                     }
                     advancedFailureDisclosure(message: message)
                 }

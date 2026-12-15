@@ -67,12 +67,16 @@ final class ProviderFirstOnboardingTests: XCTestCase {
 
     func testStartingModelLineWithoutACatalogRowNamesTheModel() {
         XCTAssertEqual(
-            OnboardingCopy.startingModelLine(model: "org/model", rows: [], ramGB: 16),
+            OnboardingCopy.startingModelLine(model: "org/model", rows: [], ramGB: 16, downloadBytes: nil),
             "Using org/model."
         )
         XCTAssertEqual(
+            OnboardingCopy.startingModelLine(model: "org/model", rows: [], ramGB: 16, downloadBytes: 4.6 * 1_073_741_824),
+            d("Using org/model · 4§6 GB download.")
+        )
+        XCTAssertEqual(
             OnboardingCopy.earnStartingModelLine(ramGB: 16),
-            "This Mac has 16 GB of memory. Malibu starts with the smallest paid model that fits and checks larger ones later in the background."
+            "This Mac has 16 GB of memory. Malibu starts serving a paid model that fits and checks larger ones later in the background."
         )
     }
 
@@ -89,20 +93,27 @@ final class ProviderFirstOnboardingTests: XCTestCase {
         XCTAssertEqual(body?["model"] as? String, "org/model")
         XCTAssertEqual(body?["stream"] as? Bool, true)
 
-        let noPort = await ModelSelfTest.run(port: nil, transport: SelfTestTransport(result: .success(reply)))
-        XCTAssertEqual(noPort, .failed(ChatFailure.unavailable.localizedDescription))
-        let passed = await ModelSelfTest.run(port: 18_080, transport: SelfTestTransport(result: .success(reply)))
+        func run(_ results: [Result<ChatCompletion, ChatFailure>], timeout: TimeInterval = 5) async -> ModelSelfTest.Outcome {
+            await ModelSelfTest.run(
+                port: 18_080,
+                transport: SelfTestTransport(results: results),
+                timeout: timeout,
+                retryInterval: 0.01
+            )
+        }
+        let noPort = await ModelSelfTest.run(port: nil, transport: SelfTestTransport(results: [.success(reply)]))
+        XCTAssertEqual(noPort, .failed("Malibu could not find the provider's local port."))
+        let passed = await run([.success(reply)])
         XCTAssertEqual(passed, .passed)
-        let preempted = await ModelSelfTest.run(port: 18_080, transport: SelfTestTransport(result: .failure(.preempted)))
-        XCTAssertEqual(preempted, .passed)
-        let refused = await ModelSelfTest.run(port: 18_080, transport: SelfTestTransport(result: .failure(.http(503))))
-        XCTAssertEqual(refused, .failed(ChatFailure.http(503).localizedDescription))
-        let stalled = await ModelSelfTest.run(
-            port: 18_080,
-            transport: SelfTestTransport(result: .success(reply), delaySeconds: 5),
-            timeout: 0.2
-        )
-        XCTAssertEqual(stalled, .failed(ChatFailure.timeout.localizedDescription))
+        // Temporary refusals are retried within the budget.
+        let afterRefusals = await run([.failure(.http(503)), .failure(.preempted), .failure(.unavailable), .success(reply)])
+        XCTAssertEqual(afterRefusals, .passed)
+        let refused = await run([.failure(.http(500))])
+        XCTAssertEqual(refused, .failed("The provider refused the test request (HTTP 500)."))
+        let outdated = await run([.failure(.upgradeRequired)])
+        XCTAssertEqual(outdated, .providerOutdated)
+        let neverReady = await run([.failure(.http(503))], timeout: 0.2)
+        XCTAssertEqual(neverReady, .failed(ModelSelfTest.timedOutMessage(0.2)))
     }
 
     private func d(_ text: String) -> String {
@@ -112,18 +123,22 @@ final class ProviderFirstOnboardingTests: XCTestCase {
 
 @MainActor
 private final class SelfTestTransport: ChatTransport {
-    let result: Result<ChatCompletion, ChatFailure>
-    let delaySeconds: Double
-    init(result: Result<ChatCompletion, ChatFailure>, delaySeconds: Double = 0) {
-        self.result = result
-        self.delaySeconds = delaySeconds
+    /// Played in order; the last one repeats.
+    private var results: [Result<ChatCompletion, ChatFailure>]
+    init(results: [Result<ChatCompletion, ChatFailure>]) {
+        self.results = results
     }
     func capability(at endpoint: ChatEndpoint) async throws -> ChatCapability {
-        ChatCapability(model: "org/model", generation: 1, guaranteedTools: false)
+        if case let .failure(error) = results.first, error == .unavailable || error == .upgradeRequired {
+            if results.count > 1 { results.removeFirst() }
+            throw error
+        }
+        return ChatCapability(model: "org/model", generation: 1, guaranteedTools: false)
     }
     func complete(at endpoint: ChatEndpoint, body: Data,
                   onText: @escaping @MainActor (String) -> Void) async throws -> ChatCompletion {
-        if delaySeconds > 0 { try await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000)) }
-        return try result.get()
+        let next = results.first!
+        if results.count > 1 { results.removeFirst() }
+        return try next.get()
     }
 }

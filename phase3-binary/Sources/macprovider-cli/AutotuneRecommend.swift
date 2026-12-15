@@ -3801,7 +3801,7 @@ struct AutotuneRecommendEngine {
         // catalog identity is preferred only on the 8 GB tier.
         func preferred8GBModel(_ score: AutotuneCandidateScore) -> Bool {
             request.hardware.memoryGB == 8 && score.eligible
-                && score.catalogKey.lowercased() == "prism-ml/ternary-bonsai-2-2b-mlx-2bit"
+                && score.catalogKey.lowercased() == AutotuneRecommendationBenchmarker.preferred8GBCatalogKey
         }
         let eightGBPreferenceActive = scoredUnsorted.contains(where: preferred8GBModel)
         // The earning-potential tiebreakers shared by the sort and, below, the
@@ -7018,7 +7018,7 @@ struct AutotuneRecommendationBenchmarker {
         diagnostics: inout [String: String]
     ) {
         for key in results.keys where key != modelKey && diagnostics[key] == nil {
-            diagnostics[key] = "not selected by serve-first: below the bench gate"
+            diagnostics[key] = "not selected by serve-first"
         }
         results = results.filter { $0.key == modelKey }
     }

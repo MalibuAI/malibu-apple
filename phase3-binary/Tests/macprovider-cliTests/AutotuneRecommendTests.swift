@@ -5631,7 +5631,7 @@ final class AutotuneRecommendTests: XCTestCase {
         var diagnostics: [String: String] = [:]
         AutotuneRecommendationBenchmarker.keepOnlyServeFirstRow(key, in: &results, diagnostics: &diagnostics)
         XCTAssertEqual(Array(results.keys), [key])
-        XCTAssertEqual(diagnostics["below-gate"], "not selected by serve-first: below the bench gate")
+        XCTAssertEqual(diagnostics["below-gate"], "not selected by serve-first")
     }
 
     // SPEC-023-R030: serve-first stops at the first admitted row and reports

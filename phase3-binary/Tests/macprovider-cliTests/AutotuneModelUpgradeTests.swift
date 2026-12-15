@@ -1324,6 +1324,65 @@ extension AutotuneModelUpgradeTests {
         XCTAssertFalse(AutotuneModelUpgrade.serveFirstSweepDue(state: nil, now: benchmarked))
     }
 
+    func testOwedSweepIgnoresAKeepButNotTheDailyRetry() {
+        let released = Date(timeIntervalSince1970: 1_800_000_000)
+        let digests = ["candidate_catalog=c", "rate_card=r", "demand_rank=d"]
+        let key = AutotuneModelUpgrade.inputsKey(inputDigests: digests, binaryVersion: "1.2.3")
+        var record = AutotuneModelUpgrade.AttemptRecord(binaryVersion: "1.2.3", binaryFirstSeenAt: released)
+        record.recordKeep(inputsKey: key, at: released)
+        let store = RecordBox(record)
+        let now = released.addingTimeInterval(10 * 86_400)
+        func gate(_ at: Date, ignoreKeeps: Bool) -> AutotuneModelUpgrade.UnattendedGate {
+            AutotuneModelUpgrade.unattendedGate(
+                now: at,
+                feedGeneratedAt: [released],
+                inputDigests: digests,
+                binaryVersion: "1.2.3",
+                providerKey: "provider-1",
+                readRecord: { store.record },
+                writeRecord: { store.record = $0 },
+                ignoreKeeps: ignoreKeeps
+            )
+        }
+        XCTAssertEqual(gate(now, ignoreKeeps: false), .kept(since: released))
+        XCTAssertEqual(gate(now, ignoreKeeps: true), .proceed)
+        // The bypassed run was recorded, so a failed one cannot repeat each tick.
+        XCTAssertEqual(
+            gate(now.addingTimeInterval(6 * 3_600), ignoreKeeps: true),
+            .retryLater(until: now.addingTimeInterval(AutotuneModelUpgrade.unattendedRetrySeconds))
+        )
+    }
+
+    func testServeFirstSweepFromAFutureRecommendationIsDue() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var state = LastRecommendationState(
+            generatedAt: now.addingTimeInterval(2 * 86_400),
+            rateCardVersion: "r", demandRankVersion: "d",
+            candidateCatalogVersion: "c", candidateCatalogSHA256: "s",
+            benchmarkID: "b", benchmarkGeneratedAt: now,
+            binaryVersion: "v", hardwareIdentityHash: "h",
+            recommendedModel: "m"
+        )
+        state.partialSweep = true
+        XCTAssertTrue(AutotuneModelUpgrade.serveFirstSweepDue(state: state, now: now))
+    }
+
+    func testEvidenceRecentlySubmittedWindow() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func outcome(_ kind: String, _ offset: TimeInterval) -> HardwareEvidenceOutcome {
+            HardwareEvidenceOutcome(
+                outcome: kind,
+                reason: nil,
+                recordedAt: ISO8601DateFormatter.autotuneInternet.string(from: now.addingTimeInterval(offset))
+            )
+        }
+        XCTAssertTrue(AutotuneModelUpgrade.evidenceRecentlySubmitted(outcome("submitted", -600), now: now))
+        XCTAssertTrue(AutotuneModelUpgrade.evidenceRecentlySubmitted(outcome("pending", -600), now: now))
+        XCTAssertFalse(AutotuneModelUpgrade.evidenceRecentlySubmitted(outcome("failed", -600), now: now))
+        XCTAssertFalse(AutotuneModelUpgrade.evidenceRecentlySubmitted(outcome("submitted", -7_200), now: now))
+        XCTAssertFalse(AutotuneModelUpgrade.evidenceRecentlySubmitted(nil, now: now))
+    }
+
     func testUnattendedTriggerIsSuppressedOnBattery() {
         XCTAssertEqual(AutotuneModelUpgrade.unattendedTriggerSuppression(
             donorMode: false, poolModelID: nil, autotuneCandidate: false,

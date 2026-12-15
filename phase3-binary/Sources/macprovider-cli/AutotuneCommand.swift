@@ -2231,11 +2231,15 @@ struct AutotuneCommand: AsyncParsableCommand {
         let priorState = try? RecommendationStateStore.read()
         let owesServeFirstSweep = priorState?.partialSweep == true
         let serveFirstSweepDue = AutotuneModelUpgrade.serveFirstSweepDue(state: priorState, now: Date())
-        if owesServeFirstSweep, !serveFirstSweepDue {
-            print("model_upgrade: serve_first_sweep_waiting; the starting model keeps serving")
+        let status = await RecommendationFreshnessChecker(providerID: resolvedConfig?.providerID).status()
+        // Only the serve's unattended check waits: an attended run (the
+        // re-tune after `malibu-cli update`) must still re-tune a stale one.
+        var trustBlocked = false
+        if case .trustBlocked = status { trustBlocked = true }
+        if unattended, owesServeFirstSweep, !serveFirstSweepDue, !trustBlocked {
+            print("model_upgrade: serve_first_sweep_waiting; the starting model keeps serving for its first day")
             return
         }
-        let status = await RecommendationFreshnessChecker(providerID: resolvedConfig?.providerID).status()
         switch status {
         case .fresh:
             guard serveFirstSweepDue else {
@@ -2278,6 +2282,13 @@ struct AutotuneCommand: AsyncParsableCommand {
             rateCard: inputs.rateCard.value,
             localStatusPort: resolvedConfig.port
         )
+        // SPEC-023-R030: the serve checked power when it started this check;
+        // check again before the gate records an attempt, so an unplug does
+        // not spend the day's try.
+        if unattended, SystemPowerSourceReporter().currentPowerSourceState() == .battery {
+            print("model_upgrade: skipped reason=on_battery; the current model keeps serving")
+            return
+        }
         if unattended {
             let gate = AutotuneModelUpgrade.unattendedGate(
                 now: Date(),
@@ -2300,13 +2311,10 @@ struct AutotuneCommand: AsyncParsableCommand {
                 binaryVersion: CoordinatorClient.binaryVersion,
                 providerKey: identity.diversificationID,
                 readRecord: { AutotuneModelUpgrade.readAttempt() },
-                writeRecord: { try AutotuneModelUpgrade.writeAttempt($0) }
+                writeRecord: { try AutotuneModelUpgrade.writeAttempt($0) },
+                ignoreKeeps: owesServeFirstSweep
             )
             switch gate {
-            case .kept where owesServeFirstSweep:
-                // A keep recorded for these inputs before this install does
-                // not cover the sweep the install still owes.
-                break
             case let .kept(since):
                 print("model_upgrade: kept the current model for these inputs at \(ISO8601DateFormatter.autotuneInternet.string(from: since)); nothing to re-check until they change")
                 return
@@ -2321,12 +2329,6 @@ struct AutotuneCommand: AsyncParsableCommand {
                 throw ExitCode(75)
             case .proceed:
                 break
-            }
-            // SPEC-023-R030: the serve checked power when it started this
-            // check; check again before anything is downloaded or stopped.
-            if SystemPowerSourceReporter().currentPowerSourceState() == .battery {
-                print("model_upgrade: skipped reason=on_battery; the current model keeps serving")
-                return
             }
         }
         let receipt = try await Self.modelUpgradePrefetchReceipt(

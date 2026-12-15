@@ -19,7 +19,8 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   owed sweep is the R029 upgrade: a `partial_sweep` recommendation that is
   otherwise fresh becomes eligible 24 hours after its benchmark (no upgrade
   run stops the provider before then, stale or not, and a recorded keep does
-  not skip it), and the first upgrade run that commits its decision clears
+  not skip it, though the stagger and daily retry still apply), and the
+  first upgrade run that commits its decision clears
   the flag. The
   unattended trigger, and the unattended run again before it downloads or
   stops anything, skip on battery power (reason `on_battery`).
@@ -3834,7 +3835,10 @@ A fresh install MUST NOT wait for the full paid-yield sweep before it serves.
    it, and a run bounded by `--candidate-models` keeps a flag already set.
    While `partial_sweep` is set, `autotune --recommend --upgrade` exits
    without stopping or downloading anything until 24 hours have passed since
-   the recommendation's `generated_at`, stale or not. After that the sweep becomes eligible even if the recommendation
+   the recommendation's `generated_at`, stale or not (a `generated_at` more
+   than an hour in the future counts as due); this wait applies only to the
+   serve's unattended check, so the re-tune after `malibu-cli update` still
+   re-tunes a stale recommendation. After that the sweep becomes eligible even if the recommendation
    reads fresh, and a keep recorded for the same inputs does not skip it.
    The R029 stagger, retry, idle and switch rules still apply, so it starts
    between 24 hours and about 78 hours after install (the 48-hour stagger is
@@ -3852,8 +3856,12 @@ A fresh install MUST NOT wait for the full paid-yield sweep before it serves.
    admission ceiling, the coordinator refuses the provider's hello with
    `autotune_model_cap_exceeded` until the new evidence is verified; the CLI
    treats that refusal as non-fatal and keeps reconnecting, as after any
-   R029 switch. Showing that wait and reconnecting on verification are
-   #2801 follow-ups, not part of this requirement.
+   R029 switch. For one hour after this Mac's own evidence submission was
+   accepted or queued, `malibu-cli status` and the app show that refusal as
+   hardware verification pending, and the app's retry resubmits evidence
+   instead of applying a smaller model; after that it reads as a failure,
+   as before. Reconnecting as soon as verification lands is a #2801
+   follow-up.
 6. **Installer.** On the fresh path the installer passes `--serve-first`
    when the staged CLI's `autotune --help` lists it, unless
    `MACPROVIDER_CANDIDATE_MODELS` is set, an upgrade re-tune is running, or

@@ -99,6 +99,10 @@ struct AgentSnapshot: Equatable {
     var lifecycleTransitionAt: Date?
     var lifecycleState: String?
     var lifecycleReason: String?
+    /// When this Mac last submitted (or queued) hardware evidence, read from
+    /// the CLI's local outcome record while a cap refusal is shown. Display
+    /// only: it never changes admission.
+    var hardwareEvidenceSubmittedAt: Date? = nil
     var lifecycleAuthority: String?
     var lifecycleWriter: String?
     var lifecycleOperationID: String?
@@ -383,6 +387,7 @@ struct AgentSnapshot: Equatable {
         lifecycleTransitionAt = nil
         lifecycleState = nil
         lifecycleReason = nil
+        hardwareEvidenceSubmittedAt = nil
         lifecycleAuthority = nil
         lifecycleWriter = nil
         lifecycleOperationID = nil
@@ -1703,7 +1708,33 @@ enum AgentSnapshotPresenter {
 
     private static func isPendingHardwareVerification(_ s: AgentSnapshot) -> Bool {
         guard s.isLocalStatusObservationCurrent() else { return false }
-        return s.lifecycleReason == "autotune_evidence_required"
+        return s.lifecycleReason == "autotune_evidence_required" || isAwaitingUpgradeVerification(s)
+    }
+
+    /// How long after a local evidence submission a cap refusal reads as the
+    /// network still verifying the new model, not as a failure.
+    static let upgradeVerificationWindow: TimeInterval = 60 * 60
+
+    /// SPEC-023-R030 §9.5 item 5: right after an upgrade to a larger model
+    /// the coordinator refuses the hello (`autotune_model_cap_exceeded`)
+    /// until the evidence this Mac just submitted is verified. Within the
+    /// window that is a wait; offering "apply a smaller model" would undo
+    /// the upgrade.
+    static func isAwaitingUpgradeVerification(_ s: AgentSnapshot, now: Date = Date()) -> Bool {
+        guard s.lifecycleReason == "autotune_model_cap_exceeded",
+              let submittedAt = s.hardwareEvidenceSubmittedAt else { return false }
+        let age = now.timeIntervalSince(submittedAt)
+        return age >= -60 && age <= upgradeVerificationWindow
+    }
+
+    /// Reads the CLI's `last-hardware-evidence.json`: the time of the last
+    /// submission that was accepted or queued, else nil.
+    static func lastHardwareEvidenceSubmission(from data: Data) -> Date? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let outcome = object["outcome"] as? String,
+              outcome == "submitted" || outcome == "pending",
+              let recordedAt = object["recorded_at"] as? String else { return nil }
+        return ISO8601DateFormatter().date(from: recordedAt)
     }
 
     private static func isHardwareEvidenceRejected(_ s: AgentSnapshot) -> Bool {

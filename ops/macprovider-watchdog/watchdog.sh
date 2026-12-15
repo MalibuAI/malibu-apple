@@ -580,6 +580,10 @@ if not isinstance(operator_paused, bool):
 if operator_paused or lifecycle.get("state") == "paused_by_operator":
     sys.exit(1)
 
+# A battery hold (#2801) fences routing on purpose and is not persisted.
+if body.get("battery_hold") is True:
+    sys.exit(1)
+
 # A creative hold deliberately unloads the language model while keeping the
 # provider process alive. Recovery-required is deliberately excluded: failed
 # restoration must remain eligible for the ordinary health restart path.

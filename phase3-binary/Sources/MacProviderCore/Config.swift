@@ -328,6 +328,10 @@ public struct AppConfig: Equatable, Sendable {
     public var idlePrewarmMaxTokens: Int
     public var idlePrewarmPrompt: String
     public var idlePrewarmRunOnBattery: Bool
+    /// #2801 step 4: hold buyer serving while the Mac runs on battery. The
+    /// hold is in memory only and ends when power returns or the process
+    /// restarts. yaml `pause_on_battery`, env MACPROVIDER_PAUSE_ON_BATTERY.
+    public var pauseOnBattery: Bool = true
     // SPEC-001: provider authentication token (closes XSEC-1 from
     // the 2026-06-10 repo audit). When set, the binary sends
     // "Authorization: Bearer <token>" on the WS connect and the
@@ -1008,6 +1012,7 @@ public enum ConfigLoader {
             try assign(&config.idlePrewarmPrompt, from: nested, key: "prompt", expected: "string")
             try assign(&config.idlePrewarmRunOnBattery, from: nested, key: "run_on_battery", expected: "boolean")
         }
+        try assign(&config.pauseOnBattery, from: dict, key: "pause_on_battery", expected: "boolean")
         if resolveCredentials {
             try assign(&config.providerToken, from: dict, key: "provider_token", expected: "string")
         }
@@ -1253,6 +1258,7 @@ public enum ConfigLoader {
         try assign(&config.idlePrewarmMaxTokens, from: environment, env: "MACPROVIDER_IDLE_PREWARM_MAX_TOKENS", expected: "integer")
         try assign(&config.idlePrewarmPrompt, from: environment, env: "MACPROVIDER_IDLE_PREWARM_PROMPT", expected: "string")
         try assign(&config.idlePrewarmRunOnBattery, from: environment, env: "MACPROVIDER_IDLE_PREWARM_ON_BATTERY", expected: "boolean")
+        try assign(&config.pauseOnBattery, from: environment, env: "MACPROVIDER_PAUSE_ON_BATTERY", expected: "boolean")
         if resolveCredentials {
             try assign(&config.providerToken, from: environment, env: "MACPROVIDER_PROVIDER_TOKEN", expected: "string")
         }

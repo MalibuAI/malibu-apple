@@ -913,6 +913,15 @@ actor CoordinatorClient {
     private var nativeMTPAdmissionRetryReleaseID: String?
     /// True from an operator pause request until it is confirmed or rejected.
     private var operatorPauseInProgress = false
+    /// #2801 step 4: buyer serving is held because the Mac runs on battery.
+    /// It uses the operator pause's drain and fence but is never written to
+    /// the lifecycle state, so a restart or a return to power ends it.
+    private(set) var batteryHold = false
+    private var batteryHoldInProgress = false
+    /// Buyer serving is held, by the operator or by a battery hold.
+    private var servingHeld: Bool { operatorPaused || batteryHold }
+    /// The wire reason for a held provider; the operator's pause names itself first.
+    private var servingHoldReason: String { operatorPaused ? "operator_paused" : "on_battery" }
     private let nativeMTPAdmissionRefreshIntervalSeconds: Double
     private var nativeMTPAdmissionRestartDraining = false
     private var pendingCatalogEnvelope: CatalogEnvelope?
@@ -1510,7 +1519,7 @@ actor CoordinatorClient {
         // Cross its authenticated registration boundary instead of publishing
         // a ready transition that can never reopen buyer routing.
         let paused = await providerStatus.operatorPauseFence
-        guard !operatorPaused, !paused, !stopped, !signalShutdownStarted,
+        guard !servingHeld, !paused, !stopped, !signalShutdownStarted,
               coordinatorSessionAccepted else { return }
         closeWebSocketAfterKeepaliveFailure()
     }
@@ -1548,7 +1557,7 @@ actor CoordinatorClient {
         guard generation == requestCapacityTransitionGeneration,
               coordinatorSessionAccepted,
               !stopped,
-              !operatorPaused
+              !servingHeld
         else { return }
         if let nextSequence = nextRequestCapacityTransitionSequence,
            transition.sequence < nextSequence {
@@ -1622,7 +1631,7 @@ actor CoordinatorClient {
     /// the next heartbeat. The state sent is the status snapshot's (degraded
     /// while held), so a paused provider stays paused.
     func publishFirstTokenStallState(held: Bool) async {
-        guard coordinatorSessionAccepted, !stopped, !operatorPaused else { return }
+        guard coordinatorSessionAccepted, !stopped, !servingHeld else { return }
         try? await sendStateUpdate(state: nil, reason: held ? "first_token_stall" : "first_token_stall_recovered")
     }
 
@@ -1724,7 +1733,8 @@ actor CoordinatorClient {
         // continues serving on a fresh socket; releasing on every loop exit
         // would drop the assertion during the rotation handshake. Intent is
         // cleared explicitly at the terminal exits below and on stop()/pause.
-        if !operatorPaused {
+        // A battery hold likewise lets the Mac sleep.
+        if !servingHeld {
             setSleepAssertionDesired(true)
         }
         var backoffNanoseconds = reconnectInitialBackoffNanoseconds
@@ -3205,9 +3215,9 @@ actor CoordinatorClient {
             try await drainFromCoordinator(reason: "coordinator drain requested")
             throw CoordinatorDrainComplete()
         case "warm_up":
-            guard !operatorPaused else {
+            guard !servingHeld else {
                 // A paused provider is not warmed back into routing; restate the pause.
-                try await sendStateUpdate(state: .unavailable, reason: "operator_paused")
+                try await sendStateUpdate(state: .unavailable, reason: servingHoldReason)
                 return
             }
             try await sendStateUpdate(state: .degraded, reason: "coordinator warm_up requested")
@@ -5583,19 +5593,19 @@ actor CoordinatorClient {
         // A live, non-paused session means the provider is serving. This is
         // load-bearing for the receipt-key-rotation session that runs outside
         // runReconnectLoop(); it is idempotent for the ordinary loop path.
-        if !operatorPaused {
+        if !servingHeld {
             setSleepAssertionDesired(true)
         }
         await installRequestCapacityStateUpdateHandler()
         startHeartbeat(intervalSeconds: interval)
-        if operatorPaused {
+        if servingHeld {
             // The first wire state of a fresh session must already carry the
             // pause; a stale local `ready` (e.g. left by a coordinator drain)
             // would otherwise route buyer traffic to a paused provider.
             await providerStatus.setOperatorPauseFence(true)
-            await providerStatus.setState(.unavailable, reason: "operator_paused")
+            await providerStatus.setState(.unavailable, reason: servingHoldReason)
         }
-        try await sendStateUpdate(state: nil, reason: operatorPaused ? "operator_paused" : reason)
+        try await sendStateUpdate(state: nil, reason: servingHeld ? servingHoldReason : reason)
         if let participant = modelRuntime as? any ShardGroupCoordinatorParticipant {
             await participant.setShardChangeHandler { [weak self] in
                 await self?.sendShardGroupMessages(sessionStarted: false)
@@ -5610,6 +5620,10 @@ actor CoordinatorClient {
                 writer: .operatorCommand,
                 operatorPaused: true
             )
+            return
+        }
+        if batteryHold {
+            // Not recorded: a battery hold never reaches the lifecycle state.
             return
         }
         var buyerServingHeldForAdmission = false
@@ -7505,6 +7519,71 @@ actor CoordinatorClient {
         return .accepted
     }
 
+    /// #2801 step 4: hold buyer serving while on battery. Drains in-flight
+    /// buyer work like an operator pause, then fences routing and drops the
+    /// keep-awake assertion. Nothing is persisted. A drain timeout reopens
+    /// serving and is retried by the caller.
+    func holdForBattery() async -> ProviderControlCommandResult {
+        if batteryHold || batteryHoldInProgress { return .accepted }
+        if operatorPaused || operatorPauseInProgress {
+            // Already fenced (or about to be) by the operator.
+            batteryHold = true
+            await providerStatus.setBatteryHold(true)
+            return .accepted
+        }
+        batteryHoldInProgress = true
+        defer { batteryHoldInProgress = false }
+        await providerStatus.setState(.draining, reason: "on_battery_draining")
+        do {
+            try await sendStateUpdate(state: nil, reason: "on_battery_draining")
+        } catch {
+            webSocket?.cancel(with: .goingAway, reason: nil)
+        }
+        guard await providerStatus.waitUntilDrained(timeoutSeconds: drainTimeoutSeconds) else {
+            await setReadyUnlessOperatorPaused(reason: "on_battery_drain_timeout")
+            try? await sendStateUpdate(state: nil, reason: "on_battery_drain_timeout")
+            return .rejected("drain_timeout")
+        }
+        batteryHold = true
+        if operatorPaused {
+            // The operator paused during the drain and owns the fence now.
+            await providerStatus.setBatteryHold(true)
+            return .accepted
+        }
+        // Drained: let the Mac sleep, as a paused provider may.
+        setSleepAssertionDesired(false)
+        await providerStatus.setBatteryHold(true)
+        await providerStatus.setOperatorPauseFence(true)
+        await providerStatus.setState(.unavailable, reason: "on_battery")
+        do {
+            try await sendStateUpdate(state: nil, reason: "on_battery")
+        } catch {
+            webSocket?.cancel(with: .goingAway, reason: nil)
+        }
+        return .accepted
+    }
+
+    /// Ends a battery hold. Under an operator pause the fence stays; otherwise
+    /// serving reopens through the same re-registration as an operator resume.
+    func releaseBatteryHold() async {
+        guard batteryHold else { return }
+        batteryHold = false
+        await providerStatus.setBatteryHold(false)
+        guard !operatorPaused, !operatorPauseInProgress else { return }
+        await providerStatus.setOperatorPauseFence(false)
+        setSleepAssertionDesired(true)
+        await setLocalReady(reason: "power_restored")
+        do {
+            try await sendStateUpdate(state: nil, reason: "power_restored")
+        } catch {
+            webSocket?.cancel(with: .goingAway, reason: nil)
+            return
+        }
+        guard coordinatorSessionAccepted else { return }
+        // The coordinator refuses unavailable -> ready; re-register instead.
+        closeWebSocketAfterKeepaliveFailure()
+    }
+
     func resumeByOperator() async -> ProviderControlCommandResult {
         guard operatorPaused else {
             return .accepted
@@ -7536,6 +7615,13 @@ actor CoordinatorClient {
         }
 
         operatorPaused = false
+        if batteryHold {
+            // The operator's pause is over, but the Mac is still on battery:
+            // keep the fence and the sleep allowance; power return resumes.
+            await providerStatus.setState(.unavailable, reason: "on_battery")
+            try? await sendStateUpdate(state: nil, reason: "on_battery")
+            return .accepted
+        }
         await providerStatus.setOperatorPauseFence(false)
         // Resuming means the provider intends to serve again: re-arm keep-awake
         // so the reconnect/serving path cannot let the Mac sleep. The canServe
@@ -7675,16 +7761,16 @@ actor CoordinatorClient {
         if nativeMTPAdmissionRestartDraining {
             // SPEC-048-R013: still waiting to restart; stay closed to new work.
             await providerStatus.setState(
-                operatorPaused ? .unavailable : .draining,
-                reason: operatorPaused ? "operator_paused" : NativeMTPAdmissionPickup.drainReason
+                servingHeld ? .unavailable : .draining,
+                reason: servingHeld ? servingHoldReason : NativeMTPAdmissionPickup.drainReason
             )
             return
         }
         // SPEC-001-R011: an update drain that did not end the process
         // reopens local admission.
         await providerStatus.reopenLocalAdmission()
-        if operatorPaused {
-            await providerStatus.setState(.unavailable, reason: "operator_paused")
+        if servingHeld {
+            await providerStatus.setState(.unavailable, reason: servingHoldReason)
         } else {
             await providerStatus.setState(.ready, reason: reason)
         }
@@ -8882,7 +8968,7 @@ actor CoordinatorClient {
         // Clamp at send time, after every await of the build: a pause accepted
         // while this heartbeat was being built must not be overtaken by a stale
         // ready/busy (#1880 audit R2).
-        if operatorPaused,
+        if servingHeld,
            let status = payload["status"] as? String,
            status == ProviderHealthState.ready.rawValue || status == ProviderHealthState.busy.rawValue {
             payload["status"] = ProviderHealthState.unavailable.rawValue
@@ -9034,11 +9120,12 @@ actor CoordinatorClient {
         }
         var newState = requestedState
         var reason = requestedReason
-        if operatorPaused, newState == .ready || newState == .busy {
+        if servingHeld, newState == .ready || newState == .busy {
             // Backstop for every caller that publishes `ready`: only
-            // resumeByOperator() (which clears operatorPaused first) may lift a pause.
+            // resumeByOperator() (which clears operatorPaused first) may lift a pause,
+            // and only releaseBatteryHold() a battery hold.
             newState = .unavailable
-            reason = "operator_paused"
+            reason = servingHoldReason
         }
         if nativeMTPAdmissionRestartDraining, newState == .ready || newState == .busy {
             // SPEC-048-R013: a new session or a finished coordinator drain must
@@ -9456,7 +9543,7 @@ actor CoordinatorClient {
             return
         }
         let finalSnapshot = await providerStatus.snapshot()
-        guard !operatorPaused,
+        guard !servingHeld,
               finalSnapshot.status == .ready || finalSnapshot.status == .busy else {
             return
         }
@@ -9480,7 +9567,7 @@ actor CoordinatorClient {
         guard generation == requestCapacityTransitionGeneration,
               coordinatorSessionAccepted,
               !stopped,
-              !operatorPaused,
+              !servingHeld,
               finalSnapshot.status == .ready || finalSnapshot.status == .busy
         else { return }
         try await sendCapacityStateUpdateBounded(payload)

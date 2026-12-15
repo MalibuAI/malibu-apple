@@ -644,6 +644,83 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(states, ["draining", "unavailable", "ready"])
     }
 
+    func testBatteryHoldDrainsFencesAndReleasesWithoutPersisting() async throws {
+        let fixture = try LifecycleFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let before = try fixture.record()
+        let recorder = CoordinatorFrameRecorder()
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let client = try await makeClient(
+            status: status, recorder: recorder,
+            lifecycleStateStore: fixture.store, lifecycleOperationID: fixture.operationID
+        )
+
+        let held = await client.holdForBattery()
+        XCTAssertEqual(held, .accepted)
+        let heldSnapshot = await status.snapshot()
+        XCTAssertEqual(heldSnapshot.status, .unavailable)
+        let heldBattery = await status.batteryHold
+        XCTAssertTrue(heldBattery)
+        let heldRequest = await status.beginRequestIfAccepting(requestID: "battery-request")
+        XCTAssertNil(heldRequest, "a battery hold fences buyer work")
+        let replay = await client.holdForBattery()
+        XCTAssertEqual(replay, .accepted)
+        // Ready publishers cannot reopen routing under the hold.
+        await status.setState(.ready, reason: "warm_up complete")
+        let backstop = await status.snapshot()
+        XCTAssertEqual(backstop.status, .unavailable)
+
+        await client.releaseBatteryHold()
+        let released = await status.snapshot()
+        XCTAssertEqual(released.status, .ready)
+        let releasedBattery = await status.batteryHold
+        XCTAssertFalse(releasedBattery)
+        let after = try fixture.record()
+        XCTAssertEqual(after.sequence, before.sequence, "a battery hold is never written to the lifecycle state")
+        XCTAssertFalse(after.operatorPauseRequested)
+
+        let frames = await recorder.frames
+        let updates = frames.compactMap { frame -> String? in
+            guard frame["type"] as? String == "state_update" else { return nil }
+            return "\(frame["state"] as? String ?? "?"):\(frame["reason"] as? String ?? "?")"
+        }
+        XCTAssertEqual(updates, ["draining:on_battery_draining", "unavailable:on_battery", "ready:power_restored"])
+    }
+
+    func testBatteryHoldAndOperatorPauseNeverLiftEachOther() async throws {
+        let status = ProviderStatus(
+            modelID: "model-a", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let client = try await makeClient(status: status, recorder: CoordinatorFrameRecorder())
+
+        // Battery first, then the operator pauses; power back keeps the pause.
+        _ = await client.holdForBattery()
+        let paused = await client.pauseByOperator()
+        XCTAssertEqual(paused, .accepted)
+        await client.releaseBatteryHold()
+        var snapshot = await status.snapshot()
+        XCTAssertEqual(snapshot.status, .unavailable)
+        var fence = await status.operatorPauseFence
+        XCTAssertTrue(fence, "power return must not lift an operator pause")
+
+        // Operator pause first, then battery; the operator's resume keeps the hold.
+        _ = await client.holdForBattery()
+        let resumed = await client.resumeByOperator()
+        XCTAssertEqual(resumed, .accepted)
+        snapshot = await status.snapshot()
+        XCTAssertEqual(snapshot.status, .unavailable)
+        fence = await status.operatorPauseFence
+        XCTAssertTrue(fence, "an operator resume must not lift a battery hold")
+
+        await client.releaseBatteryHold()
+        snapshot = await status.snapshot()
+        XCTAssertEqual(snapshot.status, .ready)
+    }
+
     func testOperatorResumePublishesGraceBeforeReadyAndDoesNotRenewOnReplay() async throws {
         let fixture = try LifecycleFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }

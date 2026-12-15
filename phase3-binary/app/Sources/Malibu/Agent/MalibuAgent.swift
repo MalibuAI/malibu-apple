@@ -965,6 +965,7 @@ final class MalibuAgent: ObservableObject {
             snapshot.advertisedMaxConcurrency = status.advertisedMaxConcurrency
             snapshot.providerEngine = status.engine
             snapshot.localImageGenerationState = status.localImageGenerationState
+            snapshot.batteryHold = status.batteryHold
             snapshot.catalogState = status.catalogState
             snapshot.catalogReleaseID = status.catalogReleaseID
             snapshot.catalogDigest = status.catalogDigest

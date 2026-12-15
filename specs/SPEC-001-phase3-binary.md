@@ -1,6 +1,21 @@
 # SPEC-001 — Phase 3 Binary: Mac Provider Inference CLI
 
-**Version:** 1.9.69 (2026-12-10, a paused provider releases its model memory and stops idle prewarm)
+**Version:** 1.9.70 (2026-12-15, a provider serves buyers only on external power)
+
+**Change log v1.9.70 (2026-12-15, Related: #2801):** §SPEC-001-R011: a
+provider with a coordinator session holds buyer serving while the Mac runs on
+battery (`pause_on_battery`, default true; env
+`MACPROVIDER_PAUSE_ON_BATTERY`). The power source is read every 10 s; two
+consecutive battery reads (one at boot) drain in-flight buyer work as an
+operator pause does, set the same pause fence, publish `unavailable` with
+reason `on_battery` and drop the keep-awake assertion. The first external
+power read clears the hold and re-registers, as an operator resume does. An
+unknown power source changes nothing. The hold is held in memory only: it is
+never written to the lifecycle state, so a restart starts unheld and reads the
+power source again. It never lifts an operator pause, and an operator resume
+does not lift it. Local requests are still admitted. `/v1/status` gains
+`battery_hold`; the watchdog does not treat a held provider as unhealthy. No
+coordinator wire field, trust tier or attestation label changes.
 
 **Change log v1.9.69 (2026-12-10, Related: #2772):** FR-16: idle prewarm
 also skips while the operator pause fence is set (`operator_paused`) and under

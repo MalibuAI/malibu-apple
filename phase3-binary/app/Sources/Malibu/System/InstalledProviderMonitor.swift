@@ -131,6 +131,8 @@ enum InstalledProviderMonitor {
         var modelProgressTokens: Int64? = nil
         var engineRuntime: EngineRuntimeStatus? = nil
         var supportsSplitEngine: Bool = false
+        /// #2801 step 4: the provider holds buyer serving while on battery.
+        var batteryHold: Bool = false
     }
 
     static func readHTTPPort(paths: ProviderPaths = .current) -> Int? {
@@ -1110,7 +1112,8 @@ enum InstalledProviderMonitor {
             engineRuntime: (trustTypedFields && capabilities.contains("split_engine_v1"))
                 ? decodeEngineRuntime(object["engine_runtime"] as? [String: Any])
                 : nil,
-            supportsSplitEngine: trustContractFields && capabilities.contains("split_engine_v1")
+            supportsSplitEngine: trustContractFields && capabilities.contains("split_engine_v1"),
+            batteryHold: trustTypedFields && object["battery_hold"] as? Bool == true
         )
     }
 

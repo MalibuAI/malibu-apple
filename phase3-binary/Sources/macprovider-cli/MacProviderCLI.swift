@@ -5720,6 +5720,19 @@ struct ServeCommand: AsyncParsableCommand {
             await operatorPauseRelease?.operatorPaused()
         }
         await firstTokenStallMonitor?.start()
+        // #2801 step 4: serve buyers only on external power. Before the
+        // listener and the coordinator session, so a boot on battery starts held.
+        let batteryServingHold: BatteryServingHold? = (resolved.pauseOnBattery ? coordinatorClient : nil).map { client in
+            BatteryServingHold(
+                powerSource: SystemPowerSourceReporter(),
+                target: BatteryServingHold.Target(
+                    hold: { await client.holdForBattery() },
+                    release: { await client.releaseBatteryHold() }
+                ),
+                log: { IdlePrewarmLogger.stdout.emit($0) }
+            )
+        }
+        await batteryServingHold?.start()
         let lifecycleProviderID = resolved.providerID
         let lifecycleModelID = resolved.model
         let lifecycleCompatibilitySetID = installedCompatibilityManifest?.compatibilitySetID
@@ -5858,6 +5871,7 @@ struct ServeCommand: AsyncParsableCommand {
             Task { [kvDiskTier, warmSet, remoteEngineRuntime, idlePrewarmer, warmSetIdleTimeoutSeconds = resolved.drainTimeoutSeconds] in
                 await idlePrewarmer?.stop()
                 await firstTokenStallMonitor?.stop()
+                await batteryServingHold?.stop()
                 await controlSocket?.stop()
                 await coordinatorClient?.stop()
                 await warmSet?.shutdown(idleTimeoutSeconds: warmSetIdleTimeoutSeconds)

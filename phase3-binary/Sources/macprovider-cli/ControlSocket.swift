@@ -1220,6 +1220,9 @@ actor ControlSocketServer {
 	private let providerWalletStatusClient: ProviderWalletStatusClient?
 	private let providerRewardAuditClient: ProviderRewardAuditClient?
 	private let providerToken: String?
+	/// Serves the coordinator earnings/accrual view to `metrics_request`
+	/// without a coordinator round trip per request.
+	private let metricsEarningsCache: CoordinatorEarningsCache?
     private let pauseProvider: (@Sendable () async -> ProviderControlCommandResult)?
     private let resumeProvider: (@Sendable () async -> ProviderControlCommandResult)?
     private let watchdogCleanup: ControlSocketWatchdogCleanup?
@@ -1284,6 +1287,12 @@ actor ControlSocketServer {
 		self.providerWalletStatusClient = providerWalletStatusClient
 		self.providerRewardAuditClient = providerRewardAuditClient
 		self.providerToken = providerToken
+		self.metricsEarningsCache = CoordinatorEarningsCache.live(
+			providerEarningsClient: providerEarningsClient,
+			malibuAccrualClient: malibuAccrualClient,
+			providerWalletStatusClient: providerWalletStatusClient,
+			providerToken: providerToken
+		)
         self.pauseProvider = pauseProvider
         self.resumeProvider = resumeProvider
         self.watchdogCleanup = watchdogCleanup
@@ -1374,6 +1383,7 @@ actor ControlSocketServer {
         let providerWalletStatusClient = providerWalletStatusClient
 		let providerRewardAuditClient = providerRewardAuditClient
         let providerToken = providerToken
+        let metricsEarningsCache = metricsEarningsCache
         let pauseProvider = pauseProvider
         let resumeProvider = resumeProvider
         acceptTask = Task.detached(priority: .userInitiated) {
@@ -1392,6 +1402,7 @@ actor ControlSocketServer {
                 providerWalletStatusClient: providerWalletStatusClient,
 				providerRewardAuditClient: providerRewardAuditClient,
                 providerToken: providerToken,
+                metricsEarningsCache: metricsEarningsCache,
                 pauseProvider: pauseProvider,
                 resumeProvider: resumeProvider,
                 kvDiskTier: self.kvDiskTier,
@@ -1466,6 +1477,7 @@ actor ControlSocketServer {
 		providerWalletStatusClient: ProviderWalletStatusClient?,
 		providerRewardAuditClient: ProviderRewardAuditClient?,
 		providerToken: String?,
+        metricsEarningsCache: CoordinatorEarningsCache?,
         pauseProvider: (@Sendable () async -> ProviderControlCommandResult)?,
         resumeProvider: (@Sendable () async -> ProviderControlCommandResult)?,
         kvDiskTier: KVDiskTier?,
@@ -1510,6 +1522,7 @@ actor ControlSocketServer {
                     providerWalletStatusClient: providerWalletStatusClient,
 					providerRewardAuditClient: providerRewardAuditClient,
                     providerToken: providerToken,
+                    metricsEarningsCache: metricsEarningsCache,
                     pauseProvider: pauseProvider,
                     resumeProvider: resumeProvider,
                     kvDiskTier: kvDiskTier,
@@ -1540,6 +1553,7 @@ actor ControlSocketServer {
 		providerWalletStatusClient: ProviderWalletStatusClient? = nil,
 		providerRewardAuditClient: ProviderRewardAuditClient? = nil,
 		providerToken: String? = nil,
+        metricsEarningsCache: CoordinatorEarningsCache? = nil,
         pauseProvider: (@Sendable () async -> ProviderControlCommandResult)? = nil,
         resumeProvider: (@Sendable () async -> ProviderControlCommandResult)? = nil,
         kvDiskTier: KVDiskTier? = nil,
@@ -1641,10 +1655,7 @@ actor ControlSocketServer {
                 case .metricsRequest:
                     var snapshot = await ControlMetricsBuilder.build(
 						providerStatus: providerStatus,
-						providerEarningsClient: providerEarningsClient,
-						malibuAccrualClient: malibuAccrualClient,
-						providerWalletStatusClient: providerWalletStatusClient,
-						providerToken: providerToken
+						earningsCache: metricsEarningsCache
 					)
                     if providerRewardAuditClient != nil,
                        providerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {

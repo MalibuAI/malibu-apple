@@ -215,6 +215,169 @@ final class ControlMetricsBuilderTests: XCTestCase {
         XCTAssertEqual(earnings.malibuRewardEligibility?.withdrawalState, "withdrawable")
     }
 
+    // The control socket serves earnings from CoordinatorEarningsCache: repeated
+    // metrics polls reach each coordinator endpoint once per refresh, and the
+    // cached accrual's freshness window is judged when each response is built.
+    func testCachedMetricsPathFetchesOnceAndJudgesFreshnessAtServeTime() async throws {
+        let status = ProviderStatus(modelID: "m", modelLoaded: true, capacity: makeCapacity())
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ControlMetricsMockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let accrual = try Self.addingFreshness(
+            to: Self.accrualEligibleJSON,
+            generatedAt: "2026-09-10T00:00:00Z",
+            staleAfter: "2026-09-10T00:01:00Z"
+        )
+        let counts = RequestCounter()
+        ControlMetricsMockURLProtocol.requestHandler = { request in
+            counts.record(request.url?.path ?? "")
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            switch request.url?.path {
+            case "/v1/provider/malibu-accrual": return (response, Data(accrual.utf8))
+            case "/v1/provider/wallet": return (response, Data(Self.walletMalformedAuditJSON.utf8))
+            default: return (response, Data(#"{"usdc_today":7}"#.utf8))
+            }
+        }
+        defer { ControlMetricsMockURLProtocol.requestHandler = nil }
+
+        let cache = try XCTUnwrap(CoordinatorEarningsCache.live(
+            providerEarningsClient: ProviderEarningsClient(
+                earningsURL: URL(string: "https://coordinator.test/providers/mp-test/earnings")!,
+                session: session
+            ),
+            malibuAccrualClient: MalibuAccrualClient(
+                accrualURL: URL(string: "https://coordinator.test/v1/provider/malibu-accrual")!,
+                session: session
+            ),
+            providerWalletStatusClient: ProviderWalletStatusClient(
+                walletURL: URL(string: "https://coordinator.test/v1/provider/wallet")!,
+                session: session
+            ),
+            providerToken: "provider-token"
+        ))
+
+        let insideWindow = Date(timeIntervalSince1970: 1_788_998_430) // 2026-09-10T00:00:30Z
+        for _ in 0..<5 {
+            let snapshot = await ControlMetricsBuilder.build(
+                providerStatus: status, earningsCache: cache, now: { insideWindow }
+            )
+            XCTAssertEqual(snapshot.earningsUsdc, 7)
+            XCTAssertEqual(snapshot.providerEarnings?.malibuProjectionFresh, true)
+            XCTAssertEqual(snapshot.providerEarnings?.malibuAllTime, 10)
+        }
+        XCTAssertEqual(counts.count("/providers/mp-test/earnings"), 1)
+        XCTAssertEqual(counts.count("/v1/provider/malibu-accrual"), 1)
+
+        // Same cached bundle, served after its stale_after: fails closed.
+        let afterWindow = Date(timeIntervalSince1970: 1_789_005_600) // 2026-09-10T02:00:00Z
+        let stale = await ControlMetricsBuilder.build(
+            providerStatus: status, earningsCache: cache, now: { afterWindow }
+        )
+        XCTAssertEqual(stale.earningsUsdc, 7)
+        XCTAssertEqual(stale.providerEarnings?.malibuProjectionFresh, false)
+        XCTAssertNil(stale.providerEarnings?.malibuWithdrawable)
+        XCTAssertEqual(counts.count("/v1/provider/malibu-accrual"), 1)
+    }
+
+    // The coordinator bounds a reward projection to 60 s, so the cache must
+    // refresh ahead of stale_after or the app would flip to "projection
+    // unavailable" between refreshes.
+    func testEarningsCacheRefreshesAheadOfAccrualStaleAfter() async throws {
+        let clock = EarningsCacheTestClock()
+        let t0 = clock.now()
+        let coordinator = ScriptedCoordinator([
+            try Self.accrualOutcome(generatedAt: t0, staleAfter: t0.addingTimeInterval(60)),
+            try Self.accrualOutcome(generatedAt: t0.addingTimeInterval(50), staleAfter: t0.addingTimeInterval(110)),
+            try Self.accrualOutcome(generatedAt: t0.addingTimeInterval(100), staleAfter: t0.addingTimeInterval(160)),
+        ])
+        let cache = CoordinatorEarningsCache(
+            accrualConfigured: true,
+            walletConfigured: true,
+            clock: { clock.now() },
+            fetcher: { await coordinator.fetch() }
+        )
+
+        var fetchedAt: [Int] = []
+        for elapsed in stride(from: 0, through: 140, by: 5) {
+            if elapsed > 0 { clock.advance(5) }
+            let before = await coordinator.calls
+            let inputs = await cache.current(servedRequestsTotal: 0)
+            let earnings = ControlMetricsBuilder.composeEarnings(inputs, now: clock.now())
+            XCTAssertEqual(earnings?.malibuProjectionFresh, true, "projection stale at +\(elapsed)s")
+            await cache.waitForPendingRefresh()
+            if await coordinator.calls > before { fetchedAt.append(elapsed) }
+        }
+        XCTAssertEqual(fetchedAt, [0, 50, 100])
+    }
+
+    func testEarningsCacheWaitsForRefreshWhenCachedProjectionAlreadyStale() async throws {
+        let clock = EarningsCacheTestClock()
+        let t0 = clock.now()
+        let coordinator = ScriptedCoordinator([
+            try Self.accrualOutcome(generatedAt: t0, staleAfter: t0.addingTimeInterval(60)),
+            try Self.accrualOutcome(generatedAt: t0.addingTimeInterval(65), staleAfter: t0.addingTimeInterval(125)),
+        ])
+        let cache = CoordinatorEarningsCache(
+            accrualConfigured: true,
+            walletConfigured: false,
+            clock: { clock.now() },
+            fetcher: { await coordinator.fetch() }
+        )
+        _ = await cache.current(servedRequestsTotal: 0)
+
+        // No poll landed inside the refresh lead (app asleep, window hidden).
+        clock.advance(70)
+        let inputs = await cache.current(servedRequestsTotal: 0)
+        let earnings = ControlMetricsBuilder.composeEarnings(inputs, now: clock.now())
+        XCTAssertEqual(earnings?.malibuProjectionFresh, true)
+        XCTAssertEqual(earnings?.malibuAllTime, 10)
+        let calls = await coordinator.calls
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testEarningsCacheServesStaleProjectionWithoutWaitingWhileBackingOff() async throws {
+        let clock = EarningsCacheTestClock()
+        let t0 = clock.now()
+        let coordinator = ScriptedCoordinator([
+            try Self.accrualOutcome(generatedAt: t0, staleAfter: t0.addingTimeInterval(60)),
+            CoordinatorEarningsFetchOutcome(accrual: .failed, walletStatus: .failed),
+        ])
+        let cache = CoordinatorEarningsCache(
+            accrualConfigured: true,
+            walletConfigured: true,
+            clock: { clock.now() },
+            fetcher: { await coordinator.fetch() }
+        )
+        _ = await cache.current(servedRequestsTotal: 0)
+        clock.advance(55)
+        _ = await cache.current(servedRequestsTotal: 0) // refresh ahead of stale_after; fails
+        await cache.waitForPendingRefresh()
+
+        await coordinator.hold()
+        clock.advance(10)
+        // Coordinator down: answered at once, projection reported unavailable.
+        let inputs = await cache.current(servedRequestsTotal: 0)
+        await coordinator.release()
+        let earnings = ControlMetricsBuilder.composeEarnings(inputs, now: clock.now())
+        XCTAssertEqual(earnings?.malibuProjectionFresh, false)
+        let calls = await coordinator.calls
+        XCTAssertEqual(calls, 2)
+    }
+
+    private static func accrualOutcome(generatedAt: Date, staleAfter: Date) throws -> CoordinatorEarningsFetchOutcome {
+        let formatter = ISO8601DateFormatter()
+        let json = try addingFreshness(
+            to: accrualEligibleJSON,
+            generatedAt: formatter.string(from: generatedAt),
+            staleAfter: formatter.string(from: staleAfter)
+        )
+        let accrual = try JSONDecoder().decode(MalibuAccrualSummary.self, from: Data(json.utf8))
+        return CoordinatorEarningsFetchOutcome(accrual: .value(accrual))
+    }
+
     private func buildSnapshot(
         walletJSON: String,
         includeAccrualClient: Bool = true,
@@ -417,6 +580,13 @@ final class ControlMetricsBuilderTests: XCTestCase {
       }
     }
     """
+}
+
+private final class RequestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counts: [String: Int] = [:]
+    func record(_ path: String) { lock.withLock { counts[path, default: 0] += 1 } }
+    func count(_ path: String) -> Int { lock.withLock { counts[path, default: 0] } }
 }
 
 private final class ControlMetricsMockURLProtocol: URLProtocol {

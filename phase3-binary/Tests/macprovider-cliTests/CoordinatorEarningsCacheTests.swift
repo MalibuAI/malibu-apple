@@ -296,6 +296,85 @@ final class CoordinatorEarningsCacheTests: XCTestCase {
         XCTAssertEqual(calls, 2)
     }
 
+    // MARK: - Freshness labelling and clock steps
+
+    private static func freshEarnings(_ usdcToday: Double) throws -> CoordinatorEarningsFetchOutcome {
+        let json = #"{"provider_id":"mp-test","usdc_today":\#(usdcToday),"earnings_projection_fresh":true}"#
+        return CoordinatorEarningsFetchOutcome(
+            earnings: .value(try JSONDecoder().decode(ProviderEarningsSummary.self, from: Data(json.utf8)))
+        )
+    }
+
+    func testFailedEarningsRefreshIsNeverReportedFresh() async throws {
+        let clock = EarningsCacheTestClock()
+        let coordinator = ScriptedCoordinator([try Self.freshEarnings(1), Self.down, try Self.freshEarnings(2)])
+        let cache = makeCache(coordinator, clock: clock)
+
+        let first = await cache.current(servedRequestsTotal: 0)
+        XCTAssertFalse(first.earningsStale)
+        XCTAssertEqual(ControlMetricsBuilder.composeEarnings(first, now: clock.now())?.earningsProjectionFresh, true)
+
+        clock.advance(60)
+        _ = await cache.current(servedRequestsTotal: 0)
+        await cache.waitForPendingRefresh()
+        let failed = await cache.current(servedRequestsTotal: 0)
+        XCTAssertTrue(failed.earningsStale, "a failed earnings refresh must mark the cached value stale")
+        let composed = ControlMetricsBuilder.composeEarnings(failed, now: clock.now())
+        XCTAssertEqual(composed?.usdcToday, 1, "the last good figures are kept")
+        XCTAssertEqual(composed?.earningsProjectionFresh, false, "but never labelled fresh")
+
+        // Recovery after the 60 s backoff clears the flag.
+        clock.advance(60)
+        _ = await cache.current(servedRequestsTotal: 0)
+        await cache.waitForPendingRefresh()
+        let recovered = await cache.current(servedRequestsTotal: 0)
+        XCTAssertFalse(recovered.earningsStale)
+        XCTAssertEqual(ControlMetricsBuilder.composeEarnings(recovered, now: clock.now())?.earningsProjectionFresh, true)
+        XCTAssertEqual(recovered.earnings?.usdcToday, 2)
+    }
+
+    func testEarningsOlderThanTwiceTTLAreStaleEvenWithoutAFailedRound() async throws {
+        let clock = EarningsCacheTestClock()
+        // Earnings answer once, then the earnings client is not attempted
+        // (accrual-only rounds), so no failure is recorded for it.
+        let accrualOnly = CoordinatorEarningsFetchOutcome()
+        let coordinator = ScriptedCoordinator([try Self.freshEarnings(1), accrualOnly])
+        let cache = makeCache(coordinator, clock: clock)
+        _ = await cache.current(servedRequestsTotal: 0)
+
+        clock.advance(119)
+        let young = await cache.current(servedRequestsTotal: 0)
+        XCTAssertFalse(young.earningsStale)
+        await cache.waitForPendingRefresh()
+        clock.advance(2)
+        let old = await cache.current(servedRequestsTotal: 0)
+        XCTAssertTrue(old.earningsStale, "earnings older than 2 x ttl are stale")
+    }
+
+    func testBackwardWallClockStepDoesNotStallRefreshes() async throws {
+        let wall = EarningsCacheTestClock()
+        let mono = EarningsCacheTestClock()
+        let coordinator = ScriptedCoordinator([try Self.ok(1), try Self.ok(2)])
+        let cache = CoordinatorEarningsCache(
+            accrualConfigured: false,
+            walletConfigured: false,
+            clock: { wall.now() },
+            uptime: { mono.now().timeIntervalSince1970 },
+            fetcher: { await coordinator.fetch() }
+        )
+        _ = await cache.current(servedRequestsTotal: 0)
+
+        // The wall clock steps back an hour; monotonic time moves on 61 s.
+        wall.advance(-3600)
+        mono.advance(61)
+        _ = await cache.current(servedRequestsTotal: 0)
+        await cache.waitForPendingRefresh()
+        let served = await cache.current(servedRequestsTotal: 0)
+        XCTAssertEqual(served.earnings?.usdcToday, 2, "refresh scheduling must follow monotonic time")
+        let calls = await coordinator.calls
+        XCTAssertEqual(calls, 2)
+    }
+
     // MARK: - Live wiring
 
     func testLiveCacheIsNilWithoutTokenOrClients() throws {

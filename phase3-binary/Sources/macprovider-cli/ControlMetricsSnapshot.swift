@@ -198,6 +198,10 @@ enum ControlMetricsBuilder {
 		now: Date
 	) -> ProviderEarningsSummary? {
         var earnings = inputs.earnings
+        if inputs.earningsStale {
+            // Keep the last good figures, but never label them fresh.
+            earnings = earnings?.markingEarningsProjectionStale()
+        }
         var rewardProjectionAttempted = false
         var selectedRewardProjection = false
         if inputs.accrualConfigured {

@@ -578,6 +578,43 @@ public struct ProviderEarningsSummary: Codable, Equatable, Sendable {
             emission: emission
         )
     }
+
+    /// Same summary with `earnings_projection_fresh` cleared: used when the
+    /// figures come from a cache whose earnings refresh failed or is too old.
+    func markingEarningsProjectionStale() -> ProviderEarningsSummary {
+        ProviderEarningsSummary(
+            walletBound: walletBound,
+            trustTier: trustTier,
+            unpaidLedgerBacklogUSDC: unpaidLedgerBacklogUSDC,
+            unpaidLedgerBacklogMALIBU: unpaidLedgerBacklogMALIBU,
+            usdcToday: usdcToday,
+            usdcWeek: usdcWeek,
+            usdcPending: usdcPending,
+            usdcLifetime: usdcLifetime,
+            creditsByModel: creditsByModel,
+            malibuToday: malibuToday,
+            malibuAllTime: malibuAllTime,
+            trustCriteriaMet: trustCriteriaMet,
+            trustCriteriaRequired: trustCriteriaRequired,
+            economicCriteria: economicCriteria,
+            additionalCriteria: additionalCriteria,
+            malibuWithdrawable: malibuWithdrawable,
+            malibuHeld: malibuHeld,
+            malibuHoldReasons: malibuHoldReasons,
+            malibuDailyCap: malibuDailyCap,
+            malibuWalletDailyCap: malibuWalletDailyCap,
+            malibuRewardEligibility: malibuRewardEligibility,
+            rewardAuditSupported: rewardAuditSupported,
+            idlePrewarm: idlePrewarm,
+            malibuProjectionFresh: malibuProjectionFresh,
+            earningsProjectionFresh: false,
+            payoutsEnabled: payoutsEnabled,
+            lastPaidJobAtUTC: lastPaidJobAtUTC,
+            malibuRetainedHoldReasons: malibuRetainedHoldReasons,
+            trustProgress: trustProgress,
+            emission: emission
+        )
+    }
 }
 
 enum ProviderEarningsClientError: Error, Equatable {

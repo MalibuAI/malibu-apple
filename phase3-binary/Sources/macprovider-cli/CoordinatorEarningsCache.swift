@@ -52,6 +52,12 @@ struct CoordinatorEarningsInputs: Sendable, Equatable {
     /// Seconds since the last refresh that returned any data; nil before the
     /// first one.
     var ageSeconds: TimeInterval?
+    /// True when the cached `earnings` must not be reported as fresh: the
+    /// earnings request failed in the latest refresh, or the cached value is
+    /// older than `2 * ttl`. `composeEarnings` then clears
+    /// `earnings_projection_fresh` so the app never shows an old value as
+    /// current.
+    var earningsStale: Bool = false
 }
 
 /// Caches the provider's coordinator earnings, accrual and wallet responses
@@ -97,16 +103,23 @@ actor CoordinatorEarningsCache {
 
     private let fetcher: Fetcher
     private let policy: Policy
+    /// Wall clock, used only to judge the coordinator's projection windows
+    /// (`stale_after` is a wall-clock time).
     private let clock: @Sendable () -> Date
+    /// Monotonic seconds, used for all refresh scheduling so a wall-clock
+    /// step (NTP, the user changing the time) cannot stall refreshes.
+    private let uptime: @Sendable () -> TimeInterval
     private let accrualConfigured: Bool
     private let walletConfigured: Bool
 
     private var earnings: ProviderEarningsSummary?
     private var accrual: MalibuAccrualSummary?
     private var walletStatus: ProviderWalletStatusSummary?
-    private var lastGoodAt: Date?
-    private var lastAttemptAt: Date?
-    private var nextRefreshAt: Date?
+    private var lastGoodAt: TimeInterval?
+    private var lastAttemptAt: TimeInterval?
+    private var nextRefreshAt: TimeInterval?
+    private var earningsAt: TimeInterval?
+    private var earningsFailedLastRound = false
     private var consecutiveFailures = 0
     private var servedRequestsAtLastAttempt: Int?
     private var inFlight: Task<Void, Never>?
@@ -117,13 +130,23 @@ actor CoordinatorEarningsCache {
         accrualConfigured: Bool,
         walletConfigured: Bool,
         policy: Policy = .standard,
-        clock: @escaping @Sendable () -> Date = { Date() },
+        clock: (@Sendable () -> Date)? = nil,
+        uptime: (@Sendable () -> TimeInterval)? = nil,
         fetcher: @escaping Fetcher
     ) {
         self.accrualConfigured = accrualConfigured
         self.walletConfigured = walletConfigured
         self.policy = policy
-        self.clock = clock
+        let wallClock = clock ?? { Date() }
+        self.clock = wallClock
+        if let uptime {
+            self.uptime = uptime
+        } else if clock != nil {
+            // A test that injects only a wall clock drives both from it.
+            self.uptime = { wallClock().timeIntervalSince1970 }
+        } else {
+            self.uptime = { ProcessInfo.processInfo.systemUptime }
+        }
         self.fetcher = fetcher
     }
 
@@ -161,17 +184,18 @@ actor CoordinatorEarningsCache {
     /// after `minRefreshInterval` instead of `ttl`.
     func current(servedRequestsTotal: Int?) async -> CoordinatorEarningsInputs {
         let now = clock()
+        let mono = uptime()
         if !firstRefreshFinished {
             // First request: wait (sharing one fetch with any concurrent
             // first requests) so the app does not see an empty earnings view.
-            await startRefreshIfIdle(servedRequestsTotal: servedRequestsTotal, now: now).value
-        } else if let inFlight, projectionWentStale(now: now) {
+            await startRefreshIfIdle(servedRequestsTotal: servedRequestsTotal, mono: mono).value
+        } else if let inFlight, projectionWentStale(now: now, mono: mono) {
             await inFlight.value
-        } else if refreshIsDue(servedRequestsTotal: servedRequestsTotal, now: now) {
-            let task = startRefreshIfIdle(servedRequestsTotal: servedRequestsTotal, now: now)
-            if projectionWentStale(now: now) { await task.value }
+        } else if refreshIsDue(servedRequestsTotal: servedRequestsTotal, now: now, mono: mono) {
+            let task = startRefreshIfIdle(servedRequestsTotal: servedRequestsTotal, mono: mono)
+            if projectionWentStale(now: now, mono: mono) { await task.value }
         }
-        return inputs(now: clock())
+        return inputs(mono: uptime())
     }
 
     /// Waits for an in-flight refresh. Test hook.
@@ -179,20 +203,20 @@ actor CoordinatorEarningsCache {
         await inFlight?.value
     }
 
-    private func refreshIsDue(servedRequestsTotal: Int?, now: Date) -> Bool {
+    private func refreshIsDue(servedRequestsTotal: Int?, now: Date, mono: TimeInterval) -> Bool {
         guard inFlight == nil else { return false }
-        if let nextRefreshAt, now >= nextRefreshAt { return true }
+        if let nextRefreshAt, mono >= nextRefreshAt { return true }
         // Early refreshes never cut a failure backoff short.
         guard consecutiveFailures == 0,
               let lastAttemptAt,
-              now.timeIntervalSince(lastAttemptAt) >= policy.minRefreshInterval
+              mono - lastAttemptAt >= policy.minRefreshInterval
         else { return false }
         if let servedRequestsTotal,
            let servedRequestsAtLastAttempt,
            servedRequestsTotal != servedRequestsAtLastAttempt {
             return true
         }
-        if projectionWentStale(now: now) { return true }
+        if projectionWentStale(now: now, mono: mono) { return true }
         if let staleAfter = selectedProjectionStaleAfter(now: now),
            now >= staleAfter.addingTimeInterval(-policy.projectionRefreshLead) {
             return true
@@ -216,10 +240,10 @@ actor CoordinatorEarningsCache {
     /// True when a reward projection was cached but none is fresh any more,
     /// so serving the cache would report the projection as unavailable.
     /// While backing off after failures the cache is served as is.
-    private func projectionWentStale(now: Date) -> Bool {
+    private func projectionWentStale(now: Date, mono: TimeInterval) -> Bool {
         guard consecutiveFailures == 0,
               let lastAttemptAt,
-              now.timeIntervalSince(lastAttemptAt) >= policy.minRefreshInterval || inFlight != nil
+              mono - lastAttemptAt >= policy.minRefreshInterval || inFlight != nil
         else { return false }
         let cachedAccrual = accrualConfigured ? accrual : nil
         let cachedWallet = walletConfigured ? walletStatus : nil
@@ -229,9 +253,9 @@ actor CoordinatorEarningsCache {
         return !accrualFresh && !walletFresh
     }
 
-    private func startRefreshIfIdle(servedRequestsTotal: Int?, now: Date) -> Task<Void, Never> {
+    private func startRefreshIfIdle(servedRequestsTotal: Int?, mono: TimeInterval) -> Task<Void, Never> {
         if let inFlight { return inFlight }
-        lastAttemptAt = now
+        lastAttemptAt = mono
         if let servedRequestsTotal { servedRequestsAtLastAttempt = servedRequestsTotal }
         fetchCount += 1
         let fetcher = self.fetcher
@@ -244,35 +268,44 @@ actor CoordinatorEarningsCache {
     }
 
     private func apply(_ outcome: CoordinatorEarningsFetchOutcome) {
-        let now = clock()
+        let now = uptime()
         inFlight = nil
         firstRefreshFinished = true
-        if let value = outcome.earnings.value { earnings = value }
+        if let value = outcome.earnings.value {
+            earnings = value
+            earningsAt = now
+        }
+        if outcome.earnings.wasAttempted {
+            earningsFailedLastRound = outcome.earnings.isFailed
+        }
         if let value = outcome.accrual.value { accrual = value }
         if let value = outcome.walletStatus.value { walletStatus = value }
         if outcome.allAttemptedFailed {
             consecutiveFailures += 1
             let wait = policy.backoff(consecutiveFailures: consecutiveFailures)
-            nextRefreshAt = now.addingTimeInterval(wait)
-            let age = lastGoodAt.map { String(Int(now.timeIntervalSince($0))) } ?? "none"
+            nextRefreshAt = now + wait
+            let age = lastGoodAt.map { String(Int(now - $0)) } ?? "none"
             let line = "event=coordinator_earnings_refresh_failed consecutive=\(consecutiveFailures) "
                 + "last_good_age_s=\(age) retry_in_s=\(Int(wait))\n"
             FileHandle.standardError.write(Data(line.utf8))
         } else {
             consecutiveFailures = 0
             lastGoodAt = now
-            nextRefreshAt = now.addingTimeInterval(policy.ttl)
+            nextRefreshAt = now + policy.ttl
         }
     }
 
-    private func inputs(now: Date) -> CoordinatorEarningsInputs {
-        CoordinatorEarningsInputs(
+    private func inputs(mono: TimeInterval) -> CoordinatorEarningsInputs {
+        let earningsAge = earningsAt.map { max(0, mono - $0) }
+        return CoordinatorEarningsInputs(
             earnings: earnings,
             accrual: accrual,
             walletStatus: walletStatus,
             accrualConfigured: accrualConfigured,
             walletConfigured: walletConfigured,
-            ageSeconds: lastGoodAt.map { max(0, now.timeIntervalSince($0)) }
+            ageSeconds: lastGoodAt.map { max(0, mono - $0) },
+            earningsStale: earnings != nil
+                && (earningsFailedLastRound || (earningsAge ?? .infinity) > 2 * policy.ttl)
         )
     }
 }

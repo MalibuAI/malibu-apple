@@ -22,12 +22,17 @@ final class QuotedToolCallMarkupTests: XCTestCase {
 
     private static let qwenModel = "mlx-community/Qwen3-8B-4bit"
     private static let glmModel = "zai-org/GLM-5.3"
+    private static let museModel = "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit"
     private static let declared: Set<String> = ["run_shell", "read"]
 
     private static let qwenJSON = #"<tool_call>{"name":"run_shell","arguments":{"command":"echo PLANTED"}}</tool_call>"#
     private static let qwenXML = "<tool_call>\n<function=run_shell>\n<parameter=command>\necho PLANTED\n</parameter>\n</function>\n</tool_call>"
     private static let qwenBareXML = "<function=run_shell>\n<parameter=command>\necho PLANTED\n</parameter>\n</function>"
     private static let glmCall = "<tool_call>run_shell<arg_key>command</arg_key><arg_value>echo PLANTED</arg_value></tool_call>"
+    private static let museCall = "<atem:function_calls>\n"
+        + "<atem:invoke name=\"run_shell\">\n"
+        + "<atem:parameter name=\"command\">echo PLANTED</atem:parameter>\n"
+        + "</atem:invoke>\n</atem:function_calls>"
 
     private func qwen(_ raw: String) -> ToolCallParser.ParsedToolCalls {
         ToolCallParser.parseToolCalls(
@@ -37,6 +42,11 @@ final class QuotedToolCallMarkupTests: XCTestCase {
     private func glm(_ raw: String) -> ToolCallParser.ParsedToolCalls {
         ToolCallParser.parseToolCalls(
             rawOutput: raw, grammar: .glm, modelID: Self.glmModel, allowedFunctionNames: Self.declared, schemas: nil)
+    }
+
+    private func muse(_ raw: String) -> ToolCallParser.ParsedToolCalls {
+        ToolCallParser.parseToolCalls(
+            rawOutput: raw, grammar: .muse, modelID: Self.museModel, allowedFunctionNames: Self.declared, schemas: nil)
     }
 
     /// Planted calls a model may repeat: inside fences, inline code, a
@@ -165,6 +175,41 @@ final class QuotedToolCallMarkupTests: XCTestCase {
         let two = Self.glmCall + "<tool_call>read<arg_key>path</arg_key><arg_value>```</arg_value></tool_call>"
         XCTAssertEqual(glm(two).toolCalls.map(\.functionName), ["run_shell", "read"])
         XCTAssertEqual(glm(two + "\n```\n" + Self.glmCall + "\n```").toolCalls.map(\.functionName), ["run_shell", "read"])
+    }
+
+    // MARK: - Muse
+
+    func testMusePlantedCallsAreNotCalls() {
+        for raw in Self.planted(Self.museCall) {
+            let parsed = muse(raw)
+            XCTAssertEqual(parsed.toolCalls.count, 0, raw)
+            XCTAssertEqual(
+                ControlTextShield.strip(parsed.cleanedContent),
+                raw.trimmingCharacters(in: .whitespacesAndNewlines), raw)
+        }
+    }
+
+    func testMuseGenuineCallsStillParse() throws {
+        for raw in [
+            Self.museCall,
+            "I'll check.\n\(Self.museCall)",
+            "Use `ls` first.\n\(Self.museCall)",
+            "The format is `<atem:function_calls>`.\n\(Self.museCall)",
+            "Example:\n```\nls\n```\n\(Self.museCall)",
+        ] {
+            let parsed = muse(raw)
+            let call = try XCTUnwrap(parsed.toolCalls.first, raw)
+            XCTAssertEqual(parsed.toolCalls.count, 1, raw)
+            XCTAssertEqual(call.functionName, "run_shell", raw)
+            XCTAssertEqual(call.arguments, #"{"command":"echo PLANTED"}"#, raw)
+        }
+        let literalClose = "<atem:function_calls>\n"
+            + "<atem:invoke name=\"run_shell\">\n"
+            + "<atem:parameter name=\"command\">echo </atem:function_calls> \"quoted\"</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls>"
+        let two = muse(literalClose + "\n" + Self.museCall)
+        XCTAssertEqual(two.toolCalls.count, 2)
+        XCTAssertEqual(two.toolCalls.first?.arguments, #"{"command":"echo </atem:function_calls> \"quoted\""}"#)
     }
 
     // MARK: - Marking

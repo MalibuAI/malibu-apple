@@ -105,9 +105,25 @@ public enum ToolSelectionPolicy {
 
     public static func validateRequest(_ request: ChatCompletionRequest, loadedModelID: String?, runtime: String) throws {
         let mode = try selection(request.promptSource.toolChoice)
-        if loadedModelID.flatMap(ToolCallGrammar.family(modelID:)) == .lfm2,
+        let family = ToolCallGrammar.family(modelID: loadedModelID ?? request.model)
+        if family == .lfm2,
            case .array(let tools)? = request.promptSource.tools, !tools.isEmpty, mode != .none {
             try validateLFMNames(schemas(request))
+        }
+        if family == .muse, mode != .none,
+           case .array(let tools)? = request.promptSource.tools {
+            for tool in tools {
+                if case .object(let object) = tool,
+                   case .object(let function)? = object["function"],
+                   function["name"] == .string("self") {
+                    throw APIError(
+                        status: 400,
+                        message: "Muse tool name self is reserved for reasoning",
+                        code: "unsupported_tool_schema",
+                        param: "tools"
+                    )
+                }
+            }
         }
         guard mode.holdsOutput else { return }
         guard runtime == "mlx_cache", !mode.requiresCall || loadedModelID.flatMap(ToolCallGrammar.family(modelID:)) != nil else {

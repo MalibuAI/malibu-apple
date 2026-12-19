@@ -33,11 +33,13 @@ enum QuotedCallMarkup {
         Envelope(ToolCallParser.functionOpen, ToolCallParser.functionClose),
     ]
     static let glmEnvelopes = [Envelope(ToolCallParser.toolCallOpen, "</tool_call>")]
+    static let museEnvelopes = [Envelope(ToolCallParser.museBlockOpen, ToolCallParser.museBlockClose)]
 
     static func envelopes(_ grammar: ToolCallGrammar?) -> [Envelope] {
         switch grammar {
         case .qwen?: return qwenEnvelopes
         case .glm?: return glmEnvelopes
+        case .muse?: return museEnvelopes
         default: return []
         }
     }
@@ -266,11 +268,19 @@ enum QuotedCallMarkup {
         var marked = false
         /// GLM: calls follow the message text on its last line.
         var callsFollowText = false
+        /// Muse ATEM block close is structural: literal `</atem:function_calls>`
+        /// inside a parameter value is data, not the envelope close.
+        let museStructuralClose: Bool
+        var museInParameter = false
+        let museParamOpenScalars = Array(ToolCallParser.museParamOpen.unicodeScalars)
+        let museParamCloseScalars = Array(ToolCallParser.museParamClose.unicodeScalars)
+        let museInvokeCloseScalars = Array(ToolCallParser.museInvokeClose.unicodeScalars)
 
-        init(envelopes: [Envelope], state: ProseState, callsFollowText: Bool) {
+        init(envelopes: [Envelope], state: ProseState, callsFollowText: Bool, muse: Bool = false) {
             self.envelopes = envelopes
             self.state = state
             self.callsFollowText = callsFollowText
+            self.museStructuralClose = muse
         }
 
         /// Reads from `index` while it is below `limit`; a match at an
@@ -282,12 +292,47 @@ enum QuotedCallMarkup {
             while index < limit {
                 let scalar = scalars[index]
                 if let close = genuineClose {
+                    if museStructuralClose {
+                        if museInParameter {
+                            if QuotedCallMarkup.matches(museParamCloseScalars, scalars, at: index) {
+                                let after = index + museParamCloseScalars.count
+                                var next = after
+                                while next < scalars.count, scalars[next].properties.isWhitespace { next += 1 }
+                                let structural = next < scalars.count
+                                    && (QuotedCallMarkup.matches(museParamOpenScalars, scalars, at: next)
+                                        || QuotedCallMarkup.matches(museInvokeCloseScalars, scalars, at: next)
+                                        || QuotedCallMarkup.matches(close, scalars, at: next))
+                                if structural {
+                                    output.append(contentsOf: museParamCloseScalars)
+                                    museInParameter = false
+                                    index = after
+                                    continue
+                                }
+                            }
+                            output.append(scalar)
+                            index += 1
+                            continue
+                        }
+                        if QuotedCallMarkup.matches(museParamOpenScalars, scalars, at: index) {
+                            let cursor = index + museParamOpenScalars.count
+                            if let quote = scalars[cursor...].firstIndex(of: "\""),
+                               quote + 1 < scalars.count, scalars[quote + 1] == ">"
+                            {
+                                output.append(contentsOf: scalars[index...quote + 1])
+                                museInParameter = true
+                                index = quote + 2
+                                continue
+                            }
+                        }
+                    }
                     if QuotedCallMarkup.matches(close, scalars, at: index) {
                         output.append(contentsOf: close)
                         state = state.afterEnvelope(endingWith: close[close.count - 1])
                         genuineClose = nil
+                        museInParameter = false
                         index += close.count
                     } else {
+                        state.consume(scalar)
                         output.append(scalar)
                         index += 1
                     }
@@ -348,7 +393,7 @@ enum QuotedCallMarkup {
         guard !envelopes.isEmpty, text.unicodeScalars.contains("<") else { return text }
         let scalars = Array(text.unicodeScalars)
         var output = String.UnicodeScalarView()
-        var scanner = Scanner(envelopes: envelopes, state: start ?? ProseState(), callsFollowText: grammar == .glm)
+        var scanner = Scanner(envelopes: envelopes, state: start ?? ProseState(), callsFollowText: grammar == .glm, muse: grammar == .muse)
         var index = 0
         if start != nil, let first = scalars.first {
             output.append(first)
@@ -366,6 +411,7 @@ enum QuotedCallMarkup {
         private let envelopes: [Envelope]
         private let lookahead: Int
         private let callsFollowText: Bool
+        private let muse: Bool
         private var previous = ""
         private var start: ProseState?
         private var scanner: Scanner
@@ -377,14 +423,15 @@ enum QuotedCallMarkup {
             envelopes = QuotedCallMarkup.envelopes(grammar)
             lookahead = envelopes.flatMap { [$0.open.count, $0.close.count] }.max() ?? 0
             callsFollowText = grammar == .glm
-            scanner = Scanner(envelopes: envelopes, state: ProseState(), callsFollowText: callsFollowText)
+            muse = grammar == .muse
+            scanner = Scanner(envelopes: envelopes, state: ProseState(), callsFollowText: callsFollowText, muse: grammar == .muse)
         }
 
         func marking(_ text: String, start: ProseState? = nil) -> String {
             guard !envelopes.isEmpty else { return text }
             if start != self.start || !ModelRuntime.IncrementalStreamFilter.sharesPrefix(previous, text, utf8Count: verifiedUTF8) {
                 self.start = start
-                scanner = Scanner(envelopes: envelopes, state: start ?? ProseState(), callsFollowText: callsFollowText)
+                scanner = Scanner(envelopes: envelopes, state: start ?? ProseState(), callsFollowText: callsFollowText, muse: muse)
                 committedUTF8 = 0
                 verifiedUTF8 = 0
                 output = String.UnicodeScalarView()

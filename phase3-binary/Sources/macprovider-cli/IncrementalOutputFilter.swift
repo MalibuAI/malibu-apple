@@ -238,6 +238,14 @@ extension ModelRuntime {
         func update(_ text: String, unchangedPrefixUTF8: Int? = nil) -> (text: String, hitStop: Bool) {
             var raw = text
             raw.makeContiguousUTF8()
+            if case .streamingSafePrefix(.afterMuseThink) = mode,
+               requestStops.contains(where: { !$0.isEmpty }) {
+                previousRaw = raw
+                counter.value += raw.utf8.count
+                return ModelRuntime.streamingSafePrefix(
+                    raw, stopTokenFilter: stopTokenFilter, requestStops: requestStops,
+                    reasoningOpen: .afterMuseThink)
+            }
             let needed = dependentPrefixUTF8
             if needed > 0 {
                 let unchanged = raw.utf8.count >= needed
@@ -999,6 +1007,16 @@ struct IncrementalInklingReasoningSplit {
 /// A cut is committed where both neighbouring scalars always break graphemes
 /// and neither the raw text nor the committed result ends in the start of a
 /// tag (`endsInsideMarker`): no tag can then span the cut.
+struct IncrementalMuseReasoningSplit {
+    private var previous = ""
+    private let keepsReasoning: Bool
+    init(keepsReasoning: Bool = true) { self.keepsReasoning = keepsReasoning }
+    mutating func splitStreamingPrefix(_ text: String) -> ReasoningOutput.Split {
+        ReasoningOutput.Muse.splitStreamingPrefix(text)
+    }
+    var restartCount: Int { 0 }
+}
+
 struct IncrementalStrayTagRemoval {
     private var call = IncrementalFirstMatch(needle: ToolCallParser.toolCallOpen)
     private var previous = ""
@@ -1093,6 +1111,7 @@ struct IncrementalToolStopText {
     private var reasoningSplit = IncrementalReasoningSplit()
     private var miniMaxReasoningSplit = IncrementalMiniMaxReasoningSplit(keepsReasoning: false)
     private var inklingReasoningSplit = IncrementalInklingReasoningSplit(keepsReasoning: false)
+    private var museReasoningSplit = IncrementalMuseReasoningSplit(keepsReasoning: false)
     private var toolText: IncrementalToolText
 
     init(observer: NativeToolCallStreamEmitter) {
@@ -1101,7 +1120,7 @@ struct IncrementalToolStopText {
     }
 
     var restartCount: Int {
-        reasoningSplit.restartCount + miniMaxReasoningSplit.restartCount + inklingReasoningSplit.restartCount + toolText.restartCount
+        reasoningSplit.restartCount + miniMaxReasoningSplit.restartCount + inklingReasoningSplit.restartCount + museReasoningSplit.restartCount + toolText.restartCount
     }
     var maxUncommittedUTF8: Int { toolText.maxUncommittedUTF8 }
     /// The prose state the last observed text starts from (`IncrementalToolText.reducedStart`).
@@ -1123,6 +1142,9 @@ struct IncrementalToolStopText {
         case .afterInklingThink:
             // Only the answer, outside every thinking frame, holds calls.
             text = inklingReasoningSplit.splitStreamingPrefix(text).answer
+        case .afterMuseThink:
+            // Only the answer, outside every `to=self` segment, holds calls.
+            text = museReasoningSplit.splitStreamingPrefix(text).answer
         case .whole:
             break
         }

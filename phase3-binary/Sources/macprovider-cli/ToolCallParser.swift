@@ -165,6 +165,8 @@ enum ToolCallParser {
             return parseMiniMaxCalls(rawOutput, modelID: modelID, allowedFunctionNames: allowedFunctionNames, schemas: schemas) ?? none
         case .inkling2?:
             return parseInklingCalls(rawOutput, modelID: modelID, allowedFunctionNames: allowedFunctionNames) ?? none
+        case .muse?:
+            return parseMuseCalls(rawOutput, modelID: modelID, allowedFunctionNames: allowedFunctionNames, schemas: schemas) ?? none
         case .gemma4?, .llama3?, .dsml?, .lfm2?:
             do {
                 let calls: [ToolCall]
@@ -207,6 +209,7 @@ enum ToolCallParser {
         case .lfm2?: return [LFMToolCallParser.startMarker]
         case .minimax?: return [miniMaxCallsStart]
         case .inkling2?: return [ReasoningOutput.Inkling.messageModel]
+        case .muse?: return ["<atem:function_calls>"]
         case .harmony?, nil: return []
         }
     }
@@ -364,6 +367,506 @@ enum ToolCallParser {
             cleanedContent: isBlank(prose) ? nil : prose, toolCalls: [], leadingContent: nil, droppedMalformedCalls: true,
             droppedCalls: inOrderFound(dropped)
         )
+    }
+
+    // MARK: Muse-Glimmer ATEM (#2500)
+
+    static let museBlockOpen = "<atem:function_calls>"
+    static let museBlockClose = "</atem:function_calls>"
+    static let museInvokeOpen = "<atem:invoke name=\""
+    static let museParamOpen = "<atem:parameter name=\""
+    static let museParamClose = "</atem:parameter>"
+    static let museInvokeClose = "</atem:invoke>"
+
+    /// Muse-Glimmer ATEM calls: one `<atem:function_calls>` block per tool
+    /// message, each holding `<atem:invoke name="NAME">` and zero or more
+    /// `<atem:parameter name="KEY">VALUE</atem:parameter>` entries. A closer
+    /// is structural only when the next non-whitespace bytes are a parameter
+    /// opener, the invoke closer, or end of input; literal tags in values are
+    /// otherwise ordinary data.
+    static func museStructuralClose(in text: String, from start: String.Index) -> Range<String.Index>? {
+        var cursor = start
+        while cursor < text.endIndex {
+            if text[cursor...].hasPrefix(museBlockClose) {
+                return cursor..<text.index(cursor, offsetBy: museBlockClose.count)
+            }
+            if text[cursor...].hasPrefix(museParamOpen) {
+                let keyStart = text.index(cursor, offsetBy: museParamOpen.count)
+                guard let keyClose = text[keyStart...].firstIndex(of: "\""),
+                      text.index(after: keyClose) < text.endIndex,
+                      text[text.index(after: keyClose)] == ">",
+                      keyClose > keyStart else { return nil }
+                var scan = text.index(after: text.index(after: keyClose))
+                var closed = false
+                while let closing = text.range(of: museParamClose, range: scan..<text.endIndex) {
+                    let after = closing.upperBound
+                    var next = after
+                    while next < text.endIndex, text[next].isWhitespace { next = text.index(after: next) }
+                    if next >= text.endIndex
+                        || text[next...].hasPrefix(museParamOpen)
+                        || text[next...].hasPrefix(museInvokeClose)
+                        || text[next...].hasPrefix(museBlockClose) {
+                        cursor = after
+                        closed = true
+                        break
+                    }
+                    scan = after
+                }
+                guard closed else { return nil }
+                continue
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
+    }
+
+    private static func isValidMuseParameterName(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 256 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 0x20 && scalar.value != 0x7F && scalar != "\"" && scalar != "<"
+        }
+    }
+
+    static func parseMuseCalls(
+        _ rawOutput: String,
+        modelID: String,
+        allowedFunctionNames: Set<String>?,
+        schemas: [String: JSONValue]?
+    ) -> ParsedToolCalls? {
+        guard rawOutput.contains(museBlockOpen) else { return nil }
+        var calls: [ToolCall] = []
+        var callPositions: [Int] = []
+        var dropped: [(position: Int, call: DroppedToolCall)] = []
+        var position = 0
+        var totalArgumentBytes = 0
+        var failedClosed = false
+        var searchFrom = rawOutput.startIndex
+        var firstBlockStart: String.Index?
+        outer: while let openRange = rawOutput.range(of: museBlockOpen, range: searchFrom..<rawOutput.endIndex) {
+            if firstBlockStart == nil { firstBlockStart = openRange.lowerBound }
+            let closeRange = museStructuralClose(in: rawOutput, from: openRange.upperBound)
+            let body = rawOutput[openRange.upperBound..<(closeRange?.lowerBound ?? rawOutput.endIndex)]
+            if closeRange == nil {
+                // An unclosed wrapper means generation was truncated inside
+                // the ATEM block: no invoke may execute as a tool call.
+                position += 1
+                var truncatedName: String?
+                if let im = body.range(of: museInvokeOpen),
+                   let nameClose = body[im.upperBound...].firstIndex(of: "\"") {
+                    truncatedName = validName(String(body[im.upperBound..<nameClose]))
+                }
+                dropped.append((position, DroppedToolCall(name: truncatedName, reason: .truncatedCall)))
+                break outer
+            }
+            var cursor = body.startIndex
+            while let im = body.range(of: museInvokeOpen, range: cursor..<body.endIndex) {
+                guard let nameClose = body[im.upperBound...].firstIndex(of: "\""),
+                      body.index(after: nameClose) < body.endIndex,
+                      body[body.index(after: nameClose)] == ">",
+                      nameClose > im.upperBound else { break }
+                let name = String(body[im.upperBound..<nameClose])
+                position += 1
+                var pCursor = body.index(after: body.index(after: nameClose))
+                var params: [(key: String, value: String)] = []
+                var invokeComplete = false
+                var invalidParameters = false
+                while pCursor < body.endIndex {
+                    while pCursor < body.endIndex, body[pCursor].isWhitespace { pCursor = body.index(after: pCursor) }
+                    if body[pCursor...].hasPrefix(museInvokeClose) {
+                        pCursor = body.index(pCursor, offsetBy: museInvokeClose.count)
+                        invokeComplete = true
+                        break
+                    }
+                    guard body[pCursor...].hasPrefix(museParamOpen) else { break }
+                    let keyStart = body.index(pCursor, offsetBy: museParamOpen.count)
+                    guard let keyClose = body[keyStart...].firstIndex(of: "\""),
+                          body.index(after: keyClose) < body.endIndex,
+                          body[body.index(after: keyClose)] == ">",
+                          keyClose > keyStart else { break }
+                    let key = String(body[keyStart..<keyClose])
+                    let valueStart = body.index(after: body.index(after: keyClose))
+                    var scan = valueStart
+                    var valueEnd: String.Index?
+                    var raw: String?
+                    while let closing = body.range(of: museParamClose, range: scan..<body.endIndex) {
+                        let after = closing.upperBound
+                        var next = after
+                        while next < body.endIndex, body[next].isWhitespace { next = body.index(after: next) }
+                        if next >= body.endIndex
+                            || body[next...].hasPrefix(museParamOpen)
+                            || body[next...].hasPrefix(museInvokeClose) {
+                            valueEnd = closing.lowerBound
+                            raw = String(body[valueStart..<closing.lowerBound])
+                            pCursor = after
+                            break
+                        }
+                        scan = closing.upperBound
+                    }
+                    guard let valueEnd, let raw else { break }
+                    _ = valueEnd
+                    if isValidMuseParameterName(key) {
+                        if params.contains(where: { $0.key == key }) {
+                            invalidParameters = true
+                        } else {
+                            params.append((key, raw))
+                        }
+                    } else {
+                        invalidParameters = true
+                    }
+                }
+                guard invokeComplete else {
+                    dropped.append((position, DroppedToolCall(name: validName(name), reason: .malformedCall)))
+                    break
+                }
+                guard isValidToolFunctionName(name) else {
+                    dropped.append((position, DroppedToolCall(name: nil, reason: .malformedCall)))
+                    cursor = pCursor
+                    continue
+                }
+                if let allowedFunctionNames, !allowedFunctionNames.contains(name) {
+                    dropped.append((position, DroppedToolCall(name: name, reason: .undeclaredFunction)))
+                    cursor = pCursor
+                    continue
+                }
+                guard !invalidParameters else {
+                    dropped.append((position, DroppedToolCall(name: name, reason: .invalidArguments)))
+                    cursor = pCursor
+                    continue
+                }
+                let schema = schemas?[name]
+                var properties: [String: JSONValue] = [:]
+                if case .object(let object)? = schema,
+                   case .object(let declared)? = object["properties"] { properties = declared }
+                var arguments: [String: JSONValue] = [:]
+                for (key, raw) in params {
+                    if let value = museValue(raw, property: properties[key]) {
+                        arguments[key] = value
+                    } else {
+                        invalidParameters = true
+                    }
+                }
+                guard !invalidParameters else {
+                    dropped.append((position, DroppedToolCall(name: name, reason: .invalidArguments)))
+                    cursor = pCursor
+                    continue
+                }
+                let value = JSONValue.object(arguments)
+                guard ToolSelectionPolicy.supportsNumericDomain(value),
+                      let json = try? value.deterministicJSONString() else {
+                    dropped.append((position, DroppedToolCall(name: name, reason: .invalidArguments)))
+                    cursor = pCursor
+                    continue
+                }
+                let argumentBytes = json.utf8.count
+                guard argumentBytes <= SPEC018_ARGUMENTS_PER_CALL_BYTE_CAP else {
+                    dropped.append(contentsOf: zip(callPositions, calls).map {
+                        (position: $0.0, call: DroppedToolCall(name: $0.1.functionName, reason: .byteCapExceeded))
+                    })
+                    dropped.append((position, DroppedToolCall(name: name, reason: .byteCapExceeded)))
+                    calls.removeAll()
+                    callPositions.removeAll()
+                    failedClosed = true
+                    break
+                }
+                guard (try? validateNoDuplicateJSONKeys(json)) != nil else {
+                    dropped.append((position, DroppedToolCall(name: name, reason: .invalidArguments)))
+                    cursor = pCursor
+                    continue
+                }
+                totalArgumentBytes += argumentBytes
+                guard totalArgumentBytes <= SPEC018_ARGUMENTS_PER_RESPONSE_BYTE_CAP else {
+                    dropped.append(contentsOf: zip(callPositions, calls).map {
+                        (position: $0.0, call: DroppedToolCall(name: $0.1.functionName, reason: .byteCapExceeded))
+                    })
+                    dropped.append((position, DroppedToolCall(name: name, reason: .byteCapExceeded)))
+                    calls.removeAll()
+                    callPositions.removeAll()
+                    failedClosed = true
+                    break
+                }
+                calls.append(ToolCall(id: newCallID(), functionName: name, arguments: json))
+                callPositions.append(position)
+                cursor = pCursor
+            }
+            if failedClosed { break outer }
+            if let closeRange { searchFrom = closeRange.upperBound } else { break }
+        }
+        if failedClosed {
+            let prose = nilIfBlank(museStrippingMarkup(rawOutput))
+            return ParsedToolCalls(
+                cleanedContent: prose, toolCalls: [], leadingContent: nil,
+                droppedMalformedCalls: true, droppedCalls: inOrderFound(dropped))
+        }
+        let prose = nilIfBlank(museStrippingMarkup(rawOutput))
+        guard !calls.isEmpty else {
+            return ParsedToolCalls(
+                cleanedContent: prose, toolCalls: [], leadingContent: nil,
+                droppedMalformedCalls: true, droppedCalls: inOrderFound(dropped))
+        }
+        let leading = firstBlockStart.flatMap { nilIfBlank(String(rawOutput[..<$0])) }
+        return ParsedToolCalls(cleanedContent: nil, toolCalls: calls, leadingContent: leading)
+    }
+
+    /// Strips only complete structural ATEM blocks and leaves literal or
+    /// unclosed opener text intact. Used when a request declares no tools: a
+    /// prose mention of the opener is not call markup, while a complete
+    /// undeclared call block is still removed.
+    static func museProseStrippingCompleteBlocks(_ text: String) -> String {
+        var result = ""
+        var cursor = text.startIndex
+        while let open = text.range(of: museBlockOpen, range: cursor..<text.endIndex) {
+            guard let close = museStructuralClose(in: text, from: open.upperBound) else {
+                result += text[cursor...]
+                return result
+            }
+            result += text[cursor..<open.lowerBound]
+            cursor = close.upperBound
+        }
+        result += text[cursor...]
+        return result
+    }
+
+    /// Visible prose prefix for a no-declared-tools Muse stream, applying
+    /// `MuseStreamingProsePrefix` to one whole text.
+    static func museStreamingVisiblePrefix(_ text: String) -> String {
+        var prefix = MuseStreamingProsePrefix()
+        return prefix.visiblePrefix(of: text)
+    }
+
+    /// Incremental visible-prose prefix for a growing Muse no-tools stream.
+    /// Complete structural blocks are skipped and following prose resumes;
+    /// literal opener prose is preserved; a pending potential block holds
+    /// only from its opener and searches new close candidates from its last
+    /// scanned offset instead of rescanning the block each token.
+    struct MuseStreamingProsePrefix {
+        private var previousText = ""
+        private var visible = ""
+        private var processedUTF8 = 0
+        private var pendingOpenUTF8: Int?
+        private var pendingScanUTF8 = 0
+
+        private static func utf8Offset(of index: String.Index, in text: String) -> Int {
+            text.utf8.distance(from: text.utf8.startIndex, to: index)
+        }
+
+        private static func index(at offset: Int, in text: String) -> String.Index {
+            let utf8 = text.utf8
+            let clamped = max(0, min(offset, utf8.count))
+            var index = utf8.index(utf8.startIndex, offsetBy: clamped)
+            while index < utf8.endIndex {
+                let byte = utf8[index]
+                if (byte & 0xC0) != 0x80 { break }
+                index = utf8.index(before: index)
+            }
+            return index
+        }
+
+        mutating func visiblePrefix(of text: String) -> String {
+            let required = pendingOpenUTF8 != nil ? previousText.utf8.count : processedUTF8
+            if required > text.utf8.count
+                || !ModelRuntime.IncrementalStreamFilter.sharesPrefix(previousText, text, utf8Count: required)
+            {
+                previousText = ""
+                visible = ""
+                processedUTF8 = 0
+                pendingOpenUTF8 = nil
+                pendingScanUTF8 = 0
+            }
+            let margin = max(0, ToolCallParser.museBlockClose.utf8.count - 1)
+            let cursorOffset: Int
+            if let pendingOpen = pendingOpenUTF8 {
+                let blockStart = Self.index(at: pendingOpen, in: text)
+                var searchOffset = max(pendingOpen, pendingScanUTF8 - margin)
+                var resolved: Int?
+                while searchOffset < text.utf8.count {
+                    let searchIndex = Self.index(at: searchOffset, in: text)
+                    guard let candidate = text.range(
+                        of: ToolCallParser.museBlockClose, range: searchIndex..<text.endIndex)
+                    else {
+                        pendingScanUTF8 = max(searchOffset, text.utf8.count - margin)
+                        previousText = text
+                        return visible
+                    }
+                    if let close = ToolCallParser.museStructuralClose(in: text, from: blockStart) {
+                        resolved = Self.utf8Offset(of: close.upperBound, in: text)
+                        break
+                    }
+                    searchOffset = Self.utf8Offset(of: candidate.upperBound, in: text)
+                }
+                guard let resolved else {
+                    pendingScanUTF8 = max(searchOffset, text.utf8.count - margin)
+                    previousText = text
+                    return visible
+                }
+                pendingOpenUTF8 = nil
+                pendingScanUTF8 = 0
+                cursorOffset = resolved
+            } else {
+                cursorOffset = processedUTF8
+            }
+            var cursor = Self.index(at: cursorOffset, in: text)
+            while cursor < text.endIndex {
+                guard let open = text.range(of: ToolCallParser.museBlockOpen, range: cursor..<text.endIndex) else {
+                    let tail = text[cursor...]
+                    let tailText = String(tail)
+                    var hold = 0
+                    for length in stride(
+                        from: min(tailText.count, ToolCallParser.museBlockOpen.count - 1), through: 1, by: -1)
+                    where ToolCallParser.museBlockOpen.hasPrefix(String(tailText.suffix(length))) {
+                        hold = length
+                        break
+                    }
+                    let end = text.index(tail.endIndex, offsetBy: -hold)
+                    visible += text[cursor..<end]
+                    processedUTF8 = Self.utf8Offset(of: end, in: text)
+                    previousText = text
+                    return visible
+                }
+                visible += text[cursor..<open.lowerBound]
+                if let close = ToolCallParser.museStructuralClose(in: text, from: open.upperBound) {
+                    cursor = close.upperBound
+                    continue
+                }
+                let after = String(text[open.upperBound...].drop(while: { $0.isWhitespace }))
+                let pending = after.isEmpty
+                    || after.hasPrefix(ToolCallParser.museInvokeOpen)
+                    || ToolCallParser.museInvokeOpen.hasPrefix(after)
+                    || after.hasPrefix(ToolCallParser.museBlockClose)
+                    || ToolCallParser.museBlockClose.hasPrefix(after)
+                if pending {
+                    let openOffset = Self.utf8Offset(of: open.lowerBound, in: text)
+                    pendingOpenUTF8 = openOffset
+                    pendingScanUTF8 = max(
+                        Self.utf8Offset(of: open.upperBound, in: text), text.utf8.count - margin)
+                    processedUTF8 = openOffset
+                    previousText = text
+                    return visible
+                }
+                visible += text[open.lowerBound..<open.upperBound]
+                cursor = open.upperBound
+            }
+            processedUTF8 = text.utf8.count
+            previousText = text
+            return visible
+        }
+    }
+
+    private static func museStrippingMarkup(_ text: String) -> String {
+        // Forward-scan the original text so deleting a block cannot join its
+        // neighbours into a new opener that a later loop would delete.
+        var result = ""
+        var cursor = text.startIndex
+        while cursor < text.endIndex, let open = text.range(of: museBlockOpen, range: cursor..<text.endIndex) {
+            result += text[cursor..<open.lowerBound]
+            if let close = museStructuralClose(in: text, from: open.upperBound) {
+                cursor = close.upperBound
+            } else {
+                cursor = text.endIndex
+            }
+        }
+        result += text[cursor...]
+        return result
+    }
+
+    private static func museDeclaredType(_ property: JSONValue?) -> String? {
+        guard case .object(let object)? = property else { return nil }
+        func names(_ value: JSONValue?) -> Set<String>? {
+            switch value {
+            case .string(let name)?: return [name]
+            case .array(let values)?:
+                var result: Set<String> = []
+                for value in values {
+                    guard case .string(let name) = value else { return nil }
+                    result.insert(name)
+                }
+                return result
+            default: return nil
+            }
+        }
+        var types: Set<String> = []
+        if let raw = object["type"] {
+            guard let parsed = names(raw) else { return nil }
+            types = parsed
+            if object["nullable"] == .bool(true) { types.insert("null") }
+        } else {
+            for key in ["anyOf", "oneOf"] {
+                guard case .array(let branches)? = object[key] else { continue }
+                for branch in branches {
+                    guard case .object(let branchObject) = branch,
+                          let parsed = names(branchObject["type"]) else { return nil }
+                    types.formUnion(parsed)
+                }
+            }
+        }
+        types.remove("null")
+        return types.count == 1 ? types.first : nil
+    }
+
+    private static func museTypeAllowsNull(_ type: JSONValue?) -> Bool {
+        if type == .string("null") { return true }
+        if case .array(let values)? = type, values.contains(.string("null")) { return true }
+        return false
+    }
+
+    private static func museAllowsNull(_ property: JSONValue?) -> Bool {
+        guard case .object(let object)? = property else { return false }
+        if museTypeAllowsNull(object["type"]) { return true }
+        if object["nullable"] == .bool(true) { return true }
+        for key in ["anyOf", "oneOf"] {
+            if case .array(let branches)? = object[key],
+               branches.contains(where: {
+                   if case .object(let branch) = $0 { return museTypeAllowsNull(branch["type"]) }
+                   return false
+               }) { return true }
+        }
+        return false
+    }
+
+    /// Rapid-MLX `_convert_param_value`: declared strings stay raw, scalars are
+    /// parsed only for their declared type, containers parse only when the
+    /// declared type matches (a mismatch fails the call closed), undeclared
+    /// values self-identify as JSON containers, and scalar parse failures
+    /// fall back to raw text rather than dropping the call.
+    private static func museValue(_ raw: String, property: JSONValue?) -> JSONValue? {
+        let declared = museDeclaredType(property)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "null" {
+            if case .object(let object)? = property, case .array(let values)? = object["enum"] {
+                let hasNull = values.contains(.null)
+                let hasStringNull = values.contains(.string("null"))
+                if hasNull && hasStringNull { return nil }
+                if hasStringNull { return .string(raw) }
+                if hasNull { return .null }
+            }
+            if museAllowsNull(property) { return .null }
+        }
+        if declared == "string" { return .string(raw) }
+        switch declared {
+        case "boolean":
+            if trimmed == "true" { return .bool(true) }
+            if trimmed == "false" { return .bool(false) }
+            return .string(raw)
+        case "integer":
+            return Int(trimmed).map(JSONValue.int) ?? .string(raw)
+        case "number":
+            guard let value = Double(trimmed), value.isFinite else { return .string(raw) }
+            return .double(value)
+        case "object":
+            guard let parsed = try? StrictJSONParser.parse(raw, maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH),
+                  case .object = parsed else { return nil }
+            return parsed
+        case "array":
+            guard let parsed = try? StrictJSONParser.parse(raw, maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH),
+                  case .array = parsed else { return nil }
+            return parsed
+        default:
+            if declared == nil || trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+                if let parsed = try? StrictJSONParser.parse(trimmed, maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH) {
+                    return parsed
+                }
+            }
+            return .string(raw)
+        }
     }
 
     /// The streaming decode re-parses the growing output on every step with

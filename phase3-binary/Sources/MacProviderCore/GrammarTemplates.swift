@@ -7,7 +7,8 @@ public enum GrammarTemplates {
     /// teaches (`GrammarConstraintState.promptsFunctionXMLHeader`); other
     /// families ignore it.
     public static func grammar(for request: ChatCompletionRequest, traits: RequestOutputTraits,
-                               qwenCallFormat: ToolSelectionPolicy.CallFormat = .jsonEnvelope) throws -> ByteGrammar? {
+                               qwenCallFormat: ToolSelectionPolicy.CallFormat = .jsonEnvelope,
+                               museToolFraming: Bool = false) throws -> ByteGrammar? {
         let family = traits.toolGrammar ?? ToolCallGrammar.family(modelID: request.model)
         switch request.responseFormat {
         case .jsonSchema(let spec):
@@ -28,7 +29,12 @@ public enum GrammarTemplates {
         let schemas = try ToolSelectionPolicy.schemas(request)
         if family == .lfm2 { try ToolSelectionPolicy.validateLFMNames(schemas) }
         for value in schemas.values { try validateRequiredProperties(value) }
-        if family == .glm || family == .dsml || family == .gemma4 || family == .minimax {
+        if family == .muse {
+            if schemas["self"] != nil {
+                throw unsupportedGrammar("Muse tool name self is reserved for reasoning")
+            }
+            for value in schemas.values { try validateMuseSchema(value) }
+        } else if family == .glm || family == .dsml || family == .gemma4 || family == .minimax {
             for value in schemas.values { try validateTaggedSchema(value) }
         }
         let names = schemas.keys.sorted().filter { name in
@@ -36,7 +42,18 @@ public enum GrammarTemplates {
             return true
         }
         return .choice(names.compactMap { name in
-            schemas[name].map { toolCall(name: name, parameters: $0, family: family, qwenCallFormat: qwenCallFormat) }
+            schemas[name].map { parameters in
+                let body = toolCall(name: name, parameters: parameters, family: family, qwenCallFormat: qwenCallFormat)
+                guard family == .muse, museToolFraming else { return body }
+                // Muse's chat template answers a tool call on a recipient
+                // channel: ` to=<name><|message|><ATEM block><|eot|>`. The
+                // post-generation split removes the frame, so validation
+                // keeps the bare ATEM language while constrained decoding
+                // generates the model's native wire shape.
+                return .sequence([
+                    .literal(" to=" + name + "<|message|>"), body, .literal("<|eot|>"),
+                ])
+            }
         })
     }
 
@@ -142,6 +159,26 @@ public enum GrammarTemplates {
             // header name, the JSON opener, `{"name":…,"args":…}`.
             return .sequence([.literal("<|message_model|>" + name + "<|content_invoke_tool_json|>{\"name\":" + quoted(name) + ",\"args\":"),
                               arguments, .literal("}<|end_message|>")])
+        case .muse:
+            // Muse-Glimmer's ATEM function-calls block: strings raw, other
+            // values JSON. Guaranteed-mode validation runs on the answer after
+            // `ReasoningOutput.Muse.split` strips recipient framing, so the
+            // envelope is the bare block. A nullable string's enum may include
+            // null (the template writes `null` for None).
+            var parts: [ByteGrammar] = [.literal("<atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n")]
+            if case .object(let object) = parameters {
+                let properties = objectProperties(object)
+                for key in properties.keys.sorted() {
+                    let property = properties[key]!
+                    let acceptsNull = declaredStringAcceptsNull(property)
+                    let rawString = acceptsNull != nil
+                    parts += [.literal("<atem:parameter name=\"" + key + "\">"),
+                              rawString ? rawStringGrammar(property, multiline: true, rawNull: acceptsNull == true) : schema(property),
+                              .literal("</atem:parameter>\n")]
+                }
+            }
+            parts.append(.literal("</atem:invoke>\n</atem:function_calls>"))
+            return .sequence(parts)
         case .gemma4:
             return .sequence([.literal("<|tool_call>call:" + name), schema(parameters, depth: 0, gemma: true), .literal("<tool_call|>")])
         case .lfm2:
@@ -217,6 +254,10 @@ public enum GrammarTemplates {
             // Inkling 2 (#2467): the JSON is the body of one content frame,
             // as the template writes an assistant reply.
             return .sequence([.literal("<|message_model|><|content_text|>"), body, .literal("<|end_message|>")])
+        case .muse?:
+            // Muse starts from a generation prompt ending `<|start|>assistant`;
+            // a user-facing answer continues ` to=user<|message|>…<|eot|>`.
+            return .sequence([.literal(" to=user<|message|>"), body, .literal("<|eot|>")])
         default:
             return body
         }
@@ -268,28 +309,126 @@ public enum GrammarTemplates {
         if let items = object["items"] { try validateRequiredProperties(items) }
     }
 
+    private static func isValidTaggedPropertyName(_ key: String) -> Bool {
+        (1...128).contains(key.utf8.count) && key.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45
+        }
+    }
+
+    private static func isValidMusePropertyName(_ key: String) -> Bool {
+        guard !key.isEmpty, key.utf8.count <= 256 else { return false }
+        return key.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 0x20 && scalar.value != 0x7F && scalar != "\"" && scalar != "<"
+        }
+    }
+
+    private static func validateTaggedLiteral(_ value: JSONValue) throws {
+        switch value {
+        case .string(let text):
+            guard !text.contains("<") else { throw unsupportedGrammar("Tagged tool schema contains a reserved delimiter") }
+        case .array(let values):
+            for child in values { try validateTaggedLiteral(child) }
+        case .object(let fields):
+            for (key, child) in fields {
+                guard isValidTaggedPropertyName(key) else {
+                    throw unsupportedGrammar("Tagged tool grammar requires safe parameter names")
+                }
+                try validateTaggedLiteral(child)
+            }
+        default:
+            break
+        }
+    }
+
     private static func validateTaggedSchema(_ value: JSONValue) throws {
         switch value {
         case .object(let object):
             if object["properties"] != nil || object["required"] != nil {
-                for key in objectProperties(object).keys {
-                    guard (1...128).contains(key.utf8.count), key.utf8.allSatisfy({
-                        (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45
-                    }) else { throw unsupportedGrammar("Tagged tool grammar requires safe parameter names") }
+                for key in objectProperties(object).keys where !isValidTaggedPropertyName(key) {
+                    throw unsupportedGrammar("Tagged tool grammar requires safe parameter names")
+                }
+            }
+            if case .object(let properties)? = object["properties"] {
+                for child in properties.values { try validateTaggedSchema(child) }
+            }
+            if let items = object["items"] {
+                if case .array(let variants) = items {
+                    for child in variants { try validateTaggedSchema(child) }
+                } else {
+                    try validateTaggedSchema(items)
+                }
+            }
+            for key in ["anyOf", "oneOf", "allOf"] {
+                if case .array(let variants)? = object[key] {
+                    for child in variants { try validateTaggedSchema(child) }
                 }
             }
             if case .array(let values)? = object["enum"] {
-                for value in values {
-                    if case .object(let fields) = value {
-                        try validateTaggedSchema(.object(["properties": .object(fields.mapValues { literalSchema($0) })]))
+                for value in values { try validateTaggedLiteral(value) }
+            }
+        case .array(let values):
+            for child in values { try validateTaggedSchema(child) }
+        default:
+            break
+        }
+    }
+
+    /// Muse ATEM is not a JSON-only tagged grammar: top-level parameter
+    /// names are ATEM attributes, but declared-string values are raw and may
+    /// carry channel markers, while object/array values are encoded JSON where
+    /// string literals escape `<` as `\u003c`. Check only the raw top-level
+    /// parameter names and raw-string enum literals; nested JSON keys/enums
+    /// stay valid. A nullable raw string whose enum contains both JSON null and
+    /// the string `"null"` is ambiguous on the wire and rejected.
+    private static func validateMuseSchema(_ value: JSONValue) throws {
+        guard case .object(let object) = value else { return }
+        if object["properties"] != nil || object["required"] != nil {
+            for key in objectProperties(object).keys where !isValidMusePropertyName(key) {
+                throw unsupportedGrammar("Muse tool grammar requires safe parameter names")
+            }
+        }
+        guard case .object(let properties)? = object["properties"] else {
+            if case .array(let candidates)? = object["enum"] {
+                for candidate in candidates {
+                    guard case .object(let fields) = candidate else { continue }
+                    for (key, value) in fields {
+                        guard isValidMusePropertyName(key) else {
+                            throw unsupportedGrammar("Muse tool grammar requires safe parameter names")
+                        }
+                        if case .string(let text) = value, text.contains("<") {
+                            throw unsupportedGrammar("Muse raw string enum contains a reserved delimiter")
+                        }
                     }
                 }
             }
-            for child in object.values { try validateTaggedSchema(child) }
-        case .array(let values): for child in values { try validateTaggedSchema(child) }
-        case .string(let text):
-            guard !text.contains("<") else { throw unsupportedGrammar("Tagged tool schema contains a reserved delimiter") }
-        default: break
+            return
+        }
+        if case .array(let candidates)? = object["enum"] {
+            for candidate in candidates {
+                guard case .object(let fields) = candidate else { continue }
+                for (key, value) in fields {
+                    guard isValidMusePropertyName(key) else {
+                        throw unsupportedGrammar("Muse tool grammar requires safe parameter names")
+                    }
+                    if case .string(let text) = value, text.contains("<") {
+                        throw unsupportedGrammar("Muse raw string enum contains a reserved delimiter")
+                    }
+                }
+            }
+        }
+        for property in properties.values {
+            guard declaredStringAcceptsNull(property) != nil,
+                  case .object(let details) = property,
+                  case .array(let values)? = details["enum"] else { continue }
+            if values.contains(.null), values.contains(.string("null")) {
+                throw unsupportedGrammar("Muse raw string enum cannot distinguish null from \"null\"")
+            }
+            if values.contains(where: {
+                if case .string(let text) = $0 { return text.contains("<") }
+                return false
+            }) {
+                throw unsupportedGrammar("Muse raw string enum contains a reserved delimiter")
+            }
         }
     }
 
@@ -487,7 +626,13 @@ public enum GrammarTemplates {
     }
 
     private static func literal(_ value: JSONValue, gemma: Bool) -> ByteGrammar {
-        guard gemma else { return .literal((try? value.deterministicJSONString()) ?? "null") }
+        guard gemma else {
+            // Muse channel markers begin with `<`; JSON's `\u003c` escape
+            // preserves the value while keeping the frame splitter from
+            // reading a string enum literal as channel markup.
+            let json = (try? value.deterministicJSONString()) ?? "null"
+            return .literal(json.replacingOccurrences(of: "<", with: "\\u003c"))
+        }
         switch value {
         case .string(let text): return .literal("<|\"|>" + text + "<|\"|>")
         case .array(let values): return .sequence([.literal("["), joined(values.map { literal($0, gemma: true) }), .literal("]")])

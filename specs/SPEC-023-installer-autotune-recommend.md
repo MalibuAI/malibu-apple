@@ -3820,8 +3820,10 @@ use it.
    persisted operator pause and the detected provider's pid again; on
    battery power, when paused, or when the provider is not the
    `--upgrade-parent-pid` process, it exits 75 with nothing downloaded or
-   stopped. A run that ends here takes its recorded attempt back and keeps
-   the stagger anchor it proceeded on, so the next check tries again. The
+   stopped. A run that exits here takes its recorded attempt back and
+   records its inputs key as `released_inputs_key`, so the next check tries
+   the same inputs again without a second stagger. Any other inputs key is
+   staggered as usual, and the next run that proceeds clears the field. The
    step 3 wait still applies before the stop.
    The installer and a manual `malibu-cli update` do not pass `--unattended`
    and are not staggered.
@@ -3865,7 +3867,7 @@ A fresh install MUST NOT wait for the full paid-yield sweep before it serves.
    no buyer request in flight or queued. The first upgrade run that commits its decision (switch or keep)
    stores the recommendation without the flag, as R029 does for a stale one;
    a run that fails before committing leaves the flag and retries under the
-   R029 once-a-day rule.
+   R029 step 9 rules.
 4. **Power.** The serve's unattended upgrade trigger MUST NOT start a check
    while the Mac runs on battery (suppression reason `on_battery`), whatever
    `pause_on_battery` says, and the unattended run MUST check again after its
@@ -4060,7 +4062,8 @@ within 24 hours, even after a flip to another set, waits. A held upgrade lock
 or lifecycle lease, a persisted operator pause, or a provider never confirmed
 idle (a status error is not idle) exits 75 without a stop; an unattended run
 also downloads nothing before the provider was idle once, or when it finds
-battery power, a pause or another provider after that wait. This run's
+battery power, a pause or another provider after that wait, and such an exit
+is retried at the next check while new inputs are still staggered. This run's
 unselected downloads are removed after a failed stop too. A keep writes state
 naming the incumbent, a challenger lacking the incumbent's signed CB or
 native-MTP admission is not switched to, a switch removes `draft_model`, and

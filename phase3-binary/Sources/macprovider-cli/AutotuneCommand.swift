@@ -2303,16 +2303,14 @@ struct AutotuneCommand: AsyncParsableCommand {
             print("model_upgrade: skipped reason=on_battery; the current model keeps serving")
             return
         }
-        let feedGeneratedAt = [
-            inputs.candidate.value.generatedAt,
-            inputs.rateCard.value.generatedAt,
-            inputs.demand.value.generatedAt,
-        ]
-        let priorPendingAnchor = unattended ? AutotuneModelUpgrade.readAttempt()?.pendingAnchor : nil
         if unattended {
             let gate = AutotuneModelUpgrade.unattendedGate(
                 now: Date(),
-                feedGeneratedAt: feedGeneratedAt,
+                feedGeneratedAt: [
+                    inputs.candidate.value.generatedAt,
+                    inputs.rateCard.value.generatedAt,
+                    inputs.demand.value.generatedAt,
+                ],
                 inputDigests: AutotuneModelUpgrade.upgradeInputDigests(
                     catalog: inputs.candidate.selectedBytes,
                     rateCard: inputs.rateCard.selectedBytes,
@@ -2359,12 +2357,7 @@ struct AutotuneCommand: AsyncParsableCommand {
                     systemLaunchDaemonInstalled: AutotuneModelUpgrade.systemLaunchDaemonInstalled()
                 )
             },
-            releaseAttempt: {
-                AutotuneModelUpgrade.releaseLatestAttempt(
-                    feedGeneratedAt: feedGeneratedAt,
-                    priorPendingAnchor: priorPendingAnchor
-                )
-            }
+            releaseAttempt: { AutotuneModelUpgrade.releaseLatestAttempt() }
         ) {
             try await Self.modelUpgradePrefetchReceipt(
                 catalog: inputs.candidate,

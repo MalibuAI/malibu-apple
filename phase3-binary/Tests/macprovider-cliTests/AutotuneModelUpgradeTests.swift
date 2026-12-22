@@ -648,11 +648,11 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         var record: AutotuneModelUpgrade.AttemptRecord? = .init(
             binaryVersion: "1.2.3", binaryFirstSeenAt: feed, attempts: [earlier]
         )
-        func gate(at date: Date, feed: Date) -> AutotuneModelUpgrade.UnattendedGate {
+        func gate(at date: Date, feed: Date, inputs: String = "c") -> AutotuneModelUpgrade.UnattendedGate {
             AutotuneModelUpgrade.unattendedGate(
                 now: date,
                 feedGeneratedAt: [feed],
-                inputDigests: ["c"],
+                inputDigests: [inputs],
                 binaryVersion: "1.2.3",
                 providerKey: "provider-1",
                 readRecord: { record },
@@ -664,14 +664,21 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         guard case .retryLater = gate(at: nextCheck, feed: feed) else { return XCTFail("a kept attempt waits a day") }
 
         AutotuneModelUpgrade.releaseLatestAttempt(
-            feedGeneratedAt: [feed],
-            priorPendingAnchor: nil,
             readRecord: { record },
             writeRecord: { record = $0 }
         )
         XCTAssertEqual(record?.attempts, [earlier])
-        XCTAssertEqual(record?.pendingAnchor, feed)
+        XCTAssertNil(record?.pendingAnchor)
+        // New inputs still wait for their own offset.
+        let released = record
+        guard case .staggered = gate(at: nextCheck, feed: nextCheck, inputs: "d") else {
+            return XCTFail("a new release must be staggered")
+        }
+        // The same inputs, only re-stamped, do not.
+        record = released
         XCTAssertEqual(gate(at: nextCheck, feed: nextCheck), .proceed)
+        XCTAssertNil(record?.releasedInputsKey)
+        guard case .retryLater = gate(at: nextCheck, feed: nextCheck) else { return XCTFail("the new attempt counts") }
     }
 
     func testAttendedRunDownloadsWithoutWaitingForIdle() async throws {

@@ -733,13 +733,20 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         return fresh
     }
 
+    static func controllerMayRequestPrivacyWork(isDeveloperIDSigned: Bool?, isSameRelease: Bool?) -> Bool {
+        isDeveloperIDSigned == true && isSameRelease == true
+    }
+
     private func isControllerPrivacyEligible() -> Bool {
         if allowUnsignedPrivacyForTesting {
             return isEnginePrivacyEligible && !PrivacyRuntimeHardening.decryptRecheckFailed
         }
         guard isEnginePrivacyEligible,
               !PrivacyRuntimeHardening.decryptRecheckFailed,
-              ipcServer?.activeControllerPeerIdentity?.isDeveloperIDSigned == true else {
+              Self.controllerMayRequestPrivacyWork(
+                  isDeveloperIDSigned: ipcServer?.activeControllerPeerIdentity?.isDeveloperIDSigned,
+                  isSameRelease: ipcServer?.isActiveControllerSameRelease
+              ) else {
             return false
         }
         let ok = PrivacyRuntimeHardening.recheckBeforeDecrypt(probe: SystemPrivacyPostureProbe(syscalls: .live))
@@ -871,6 +878,11 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         await snapshotSerializer.capture { [self] in
             await self.buildEngineSnapshotUnlocked()
         }
+    }
+
+    private func controllerSnapshot() async -> EngineRuntimeSnapshot {
+        let snapshot = await currentEngineSnapshot()
+        return ipcServer?.snapshotForActiveController(snapshot) ?? snapshot
     }
 
     private func buildEngineSnapshotUnlocked() async -> EngineRuntimeSnapshot {
@@ -1029,7 +1041,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         do {
             switch request.action {
             case "snapshot":
-                let snap = await currentEngineSnapshot()
+                let snap = await controllerSnapshot()
                 let data = try EngineJSONCodec.encode(snap)
                 return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: data)
 
@@ -1328,6 +1340,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
 
             case "relay_blind_prepare":
+                defer { EngineLockedMemory.wipe(request.argumentsJSON) }
                 guard let args = request.argumentsJSON,
                       let wireReq = try? JSONDecoder().decode(ChatCompletionRequestWire.self, from: args) else {
                     return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "Invalid ChatCompletionRequestWire payload")
@@ -1415,6 +1428,8 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         _ = streamID
         let wireReq: ChatCompletionRequestWire
         do {
+            // The parsed request replaces these bytes. Do not hold them for the whole generation.
+            defer { EngineLockedMemory.wipe(request.rawRequestJSON) }
             wireReq = try JSONDecoder().decode(ChatCompletionRequestWire.self, from: request.rawRequestJSON)
         } catch {
             throw EngineInferError(status: 400, message: "Malformed ChatCompletionRequestWire: \(error)", type: "invalid_request_error", code: "invalid_request")
@@ -1620,7 +1635,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             let wireTools = result.toolCalls?.map {
                 EngineWireToolCall(id: $0.id, functionName: $0.functionName, arguments: $0.arguments)
             }
-            let updatedSnapshot = await currentEngineSnapshot()
+            let updatedSnapshot = await controllerSnapshot()
             return EngineInferComplete(
                 content: result.content,
                 finishReason: result.finishReason,

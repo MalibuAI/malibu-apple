@@ -1212,16 +1212,92 @@ public struct EngineInferCancel: Codable, Sendable, Equatable {
     }
 }
 
+/// JSON for the engine connection. Encoded messages, and the body of messages
+/// that carry one, live in locked memory that is overwritten when released.
 public enum EngineJSONCodec {
     public static func encode<T: Encodable>(_ value: T) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return try encoder.encode(value)
+        if let carrier = value as? any EngineBodyCarrying, let body = carrier.body {
+            return try encode(carrier, body: body)
+        }
+        return try encodePlain(value)
     }
 
     public static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        if let carrier = type as? any EngineBodyCarrying.Type,
+           let decoded = try decodeCarrier(carrier, from: data) as? T {
+            return decoded
+        }
+        return try decodePlain(type, from: data)
+    }
+
+    private static func encode<T: EngineBodyCarrying>(_ value: T, body: Data) throws -> Data {
+        let shell = try encodePlain(value.replacingBody(Data()))
+        return try EngineBodyField.insert(body, field: T.bodyField, into: shell)
+    }
+
+    private static func decodeCarrier<T: EngineBodyCarrying>(_ type: T.Type, from data: Data) throws -> T? {
+        guard let parts = try EngineBodyField.extract(field: T.bodyField, from: data) else { return nil }
+        return try decodePlain(type, from: parts.shell).replacingBody(parts.body)
+    }
+
+    private static func encodePlain<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var encoded = try encoder.encode(value)
+        return EngineLockedMemory.take(&encoded)
+    }
+
+    private static func decodePlain<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(type, from: data)
+    }
+}
+
+extension EngineControlRequest: EngineBodyCarrying {
+    static var bodyField: String { CodingKeys.argumentsJSON.rawValue }
+    var body: Data? { argumentsJSON }
+
+    func replacingBody(_ body: Data) -> EngineControlRequest {
+        EngineControlRequest(requestID: requestID, controllerEpoch: controllerEpoch, action: action, argumentsJSON: body)
+    }
+}
+
+extension EngineControlResponse: EngineBodyCarrying {
+    static var bodyField: String { CodingKeys.payloadJSON.rawValue }
+    var body: Data? { payloadJSON }
+
+    func replacingBody(_ body: Data) -> EngineControlResponse {
+        EngineControlResponse(
+            requestID: requestID,
+            ok: ok,
+            errorCode: errorCode,
+            errorMessage: errorMessage,
+            payloadJSON: body
+        )
+    }
+}
+
+extension EngineInferRequest: EngineBodyCarrying {
+    static var bodyField: String { CodingKeys.rawRequestJSON.rawValue }
+    var body: Data? { rawRequestJSON }
+
+    func replacingBody(_ body: Data) -> EngineInferRequest {
+        EngineInferRequest(
+            controllerEpoch: controllerEpoch,
+            tier: tier,
+            tenantID: tenantID,
+            isLocal: isLocal,
+            stream: stream,
+            requestID: requestID,
+            model: model,
+            rawRequestJSON: body,
+            conversationKey: conversationKey,
+            conversationCacheOnly: conversationCacheOnly,
+            ingestProvenance: ingestProvenance,
+            isRelayBlind: isRelayBlind,
+            isPrivacyClass: isPrivacyClass,
+            expectedModelHash: expectedModelHash
+        )
     }
 }

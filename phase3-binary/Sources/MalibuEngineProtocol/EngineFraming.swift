@@ -73,11 +73,47 @@ public struct EngineWireFrame: Sendable, Equatable {
     }
 }
 
-public final class EngineFrameDecoder: ByteToMessageDecoder, @unchecked Sendable {
+/// Reassembles frames directly in locked memory. It overwrites every inbound
+/// buffer once it is read, and partial payloads when the channel goes away.
+public final class EngineFrameDecoder: ChannelInboundHandler, @unchecked Sendable {
+    public typealias InboundIn = ByteBuffer
     public typealias InboundOut = EngineWireFrame
+
+    private struct Header {
+        let streamID: UInt64
+        let opcode: EngineFrameOpcode
+        let flags: EngineFrameFlags
+        let payloadLength: Int
+    }
 
     // Mutated strictly on the channel's EventLoop.
     private var maxPayloadLimit: UInt32
+    private var headerBytes: [UInt8] = []
+    private var header: Header?
+    private var payload: PartialPayload?
+    private var failed = false
+
+    private struct PartialPayload {
+        private let region: EngineLockedRegion?
+        private(set) var missing: Int
+
+        init(count: Int) {
+            region = count > 0 ? EngineLockedRegion(count: count) : nil
+            missing = count
+        }
+
+        mutating func append(_ source: UnsafeRawBufferPointer) {
+            guard let region else { return }
+            let destination = region.bytes
+            UnsafeMutableRawBufferPointer(rebasing: destination[(destination.count - missing)...]).copyMemory(from: source)
+            missing -= source.count
+        }
+
+        /// Call only when complete. `Data` copies very short contents instead of keeping the region.
+        func makeData() -> Data {
+            region?.makeData() ?? Data()
+        }
+    }
 
     public init(initialMaxPayloadBytes: Int = EngineWireFrame.maxPayloadBytes) {
         self.maxPayloadLimit = UInt32(max(1024, min(initialMaxPayloadBytes, EngineWireFrame.maxPayloadBytes)))
@@ -90,58 +126,120 @@ public final class EngineFrameDecoder: ByteToMessageDecoder, @unchecked Sendable
         }
     }
 
-    public func decode(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws -> DecodingState {
-        guard buffer.readableBytes >= EngineWireFrame.headerBytes else {
-            return .needMoreData
+    public func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let received = unwrapInboundIn(data)
+        defer { EngineLockedMemory.wipeReadableBytes(of: received) }
+        var unread = received
+        do {
+            while !failed, let frame = try nextFrame(from: &unread) {
+                context.fireChannelRead(wrapInboundOut(frame))
+            }
+        } catch {
+            failed = true
+            discardPartialFrame()
+            context.fireErrorCaught(error)
         }
-        let readerIndex = buffer.readerIndex
-        guard let payloadLength = buffer.getInteger(at: readerIndex, as: UInt32.self),
-              let streamID = buffer.getInteger(at: readerIndex + 4, as: UInt64.self),
-              let rawOpcode = buffer.getInteger(at: readerIndex + 12, as: UInt8.self),
-              let rawFlags = buffer.getInteger(at: readerIndex + 13, as: UInt8.self) else {
-            return .needMoreData
+    }
+
+    public func channelInactive(context: ChannelHandlerContext) {
+        discardPartialFrame()
+        context.fireChannelInactive()
+    }
+
+    public func handlerRemoved(context: ChannelHandlerContext) {
+        discardPartialFrame()
+    }
+
+    private func discardPartialFrame() {
+        headerBytes.removeAll()
+        header = nil
+        payload = nil
+    }
+
+    private func nextFrame(from buffer: inout ByteBuffer) throws -> EngineWireFrame? {
+        if header == nil {
+            let wanted = min(EngineWireFrame.headerBytes - headerBytes.count, buffer.readableBytes)
+            headerBytes += buffer.readBytes(length: wanted) ?? []
+            guard headerBytes.count == EngineWireFrame.headerBytes else { return nil }
+            let parsed = try parseHeader(headerBytes)
+            headerBytes.removeAll(keepingCapacity: true)
+            header = parsed
+            payload = PartialPayload(count: parsed.payloadLength)
         }
+        guard let header, var partial = payload else { return nil }
+        let wanted = min(partial.missing, buffer.readableBytes)
+        if wanted > 0 {
+            buffer.withUnsafeReadableBytes { partial.append(UnsafeRawBufferPointer(rebasing: $0[..<wanted])) }
+            buffer.moveReaderIndex(forwardBy: wanted)
+        }
+        payload = partial
+        guard partial.missing == 0 else { return nil }
+        self.header = nil
+        self.payload = nil
+        return EngineWireFrame(
+            streamID: header.streamID,
+            opcode: header.opcode,
+            flags: header.flags,
+            payload: partial.makeData()
+        )
+    }
+
+    private func parseHeader(_ bytes: [UInt8]) throws -> Header {
+        let payloadLength = bytes[0..<4].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+        let streamID = bytes[4..<12].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
         guard payloadLength <= maxPayloadLimit else {
             throw EngineFramingError.payloadTooLarge(payloadLength)
         }
-        guard let opcode = EngineFrameOpcode(rawValue: rawOpcode) else {
-            throw EngineFramingError.unknownOpcode(rawOpcode)
+        guard let opcode = EngineFrameOpcode(rawValue: bytes[12]) else {
+            throw EngineFramingError.unknownOpcode(bytes[12])
         }
-        let unknownBits = rawFlags & ~EngineFrameFlags.known.rawValue
-        guard unknownBits == 0 else {
-            throw EngineFramingError.unknownFlags(rawFlags)
+        guard bytes[13] & ~EngineFrameFlags.known.rawValue == 0 else {
+            throw EngineFramingError.unknownFlags(bytes[13])
         }
-        let totalLength = EngineWireFrame.headerBytes + Int(payloadLength)
-        guard buffer.readableBytes >= totalLength else {
-            return .needMoreData
-        }
-
-        buffer.moveReaderIndex(forwardBy: EngineWireFrame.headerBytes)
-        let bytes = buffer.readBytes(length: Int(payloadLength)) ?? []
-        context.fireChannelRead(wrapInboundOut(EngineWireFrame(
+        return Header(
             streamID: streamID,
             opcode: opcode,
-            flags: EngineFrameFlags(rawValue: rawFlags),
-            payload: Data(bytes)
-        )))
-        return .continue
+            flags: EngineFrameFlags(rawValue: bytes[13]),
+            payloadLength: Int(payloadLength)
+        )
     }
 }
 
-public final class EngineFrameEncoder: MessageToByteEncoder, @unchecked Sendable {
+/// Writes each frame from its own locked buffer and overwrites that buffer once
+/// the write has finished or failed.
+public final class EngineFrameEncoder: ChannelOutboundHandler, @unchecked Sendable {
     public typealias OutboundIn = EngineWireFrame
+    public typealias OutboundOut = ByteBuffer
+
+    private var failed = false
 
     public init() {}
 
-    public func encode(data: EngineWireFrame, out: inout ByteBuffer) throws {
-        guard data.payload.count <= EngineWireFrame.maxPayloadBytes else {
-            throw EngineFramingError.payloadTooLarge(UInt32(clamping: data.payload.count))
+    public func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        let frame = unwrapOutboundIn(data)
+        guard !failed, frame.payload.count <= EngineWireFrame.maxPayloadBytes else {
+            failed = true
+            let error = EngineFramingError.payloadTooLarge(UInt32(clamping: frame.payload.count))
+            promise?.fail(error)
+            context.fireErrorCaught(error)
+            return
         }
-        out.reserveCapacity(EngineWireFrame.headerBytes + data.payload.count)
-        out.writeInteger(UInt32(data.payload.count))
-        out.writeInteger(data.streamID)
-        out.writeInteger(data.opcode.rawValue)
-        out.writeInteger(data.flags.rawValue)
-        out.writeBytes(data.payload)
+        // Exact capacity, so the buffer never grows and leaves an old copy behind.
+        var buffer = context.channel.allocator.buffer(capacity: EngineWireFrame.headerBytes + frame.payload.count)
+        let locked = EngineLockedMemory.lockStorage(of: buffer)
+        buffer.writeInteger(UInt32(frame.payload.count))
+        buffer.writeInteger(frame.streamID)
+        buffer.writeInteger(frame.opcode.rawValue)
+        buffer.writeInteger(frame.flags.rawValue)
+        _ = frame.payload.withUnsafeBytes { buffer.writeBytes($0) }
+
+        let written = promise ?? context.eventLoop.makePromise(of: Void.self)
+        written.futureResult.whenComplete { [buffer] _ in
+            EngineLockedMemory.wipeReadableBytes(of: buffer)
+            if locked {
+                EngineLockedMemory.unlockStorage(of: buffer)
+            }
+        }
+        context.write(wrapOutboundOut(buffer), promise: written)
     }
 }

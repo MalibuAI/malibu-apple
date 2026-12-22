@@ -63,7 +63,8 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     nonisolated var isAttachedEnginePrivacyEligible: Bool {
-        privacyEligibleBox.get()
+        // Read the release live: a snapshot can arrive before the client has recorded it.
+        privacyEligibleBox.get() && client.isAttachedEngineSameRelease
     }
 
     func setUpdaterEngineReloadInProgress(_ inProgress: Bool, maxDurationSeconds: TimeInterval = 1_020) {
@@ -426,7 +427,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         if let text = request.text { payload["text"] = text }
         if let tokens = request.tokens { payload["tokens"] = tokens }
         if let messages = request.messages { payload["messages"] = messages }
-        let args = try JSONSerialization.data(withJSONObject: payload)
+        var encodedPayload = try JSONSerialization.data(withJSONObject: payload)
+        let args = EngineLockedMemory.take(&encodedPayload)
+        defer { EngineLockedMemory.wipe(args) }
         let response = try await client.control(action: "local_token_utility", argumentsData: args, shouldCancel: shouldCancel)
         guard let data = response.payloadJSON else {
             throw APIError(status: 502, message: "Empty token utility reply from engine", code: "engine_ipc_error")
@@ -493,15 +496,19 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     ) async throws -> CompletionResult {
         try handle.drainCancelled.check()
         let relayContext = relayBlindContextByRegistrationID.removeValue(forKey: handle.registrationID)
-        let effectivePrivacyClass = relayContext?.isPrivacyClass ?? false
+        // Relay-blind work with privacy provenance is privacy class even if its prepared context is gone.
+        // EHBP work has the same provenance but is not relay-blind, and keeps its own rules.
+        let effectivePrivacyClass = relayContext?.isPrivacyClass
+            ?? (request.isRelayBlind && request.ingestProvenance == .privacy)
         let expectedModelHash = relayContext?.modelHash
-        let wireData = try JSONEncoder().encode(
+        var encodedRequest = try JSONEncoder().encode(
             ChatCompletionRequestWire(
                 request,
                 isPrivacyClass: effectivePrivacyClass,
                 remoteFleetCacheGrant: effectivePrivacyClass ? nil : RemoteFleetCacheScope.currentGrant
             )
         )
+        let wireData = EngineLockedMemory.take(&encodedRequest)
         let isLocal = LocalPreemptionLease.current != nil
         let tier: EngineAdmissionTier = isLocal ? .localInteractive : .paidMalibu
 
@@ -521,6 +528,8 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 isRelayBlind: request.isRelayBlind,
                 isPrivacyClass: effectivePrivacyClass,
                 expectedModelHash: expectedModelHash,
+                requireSameRelease: effectivePrivacyClass,
+                onRequestEncoded: { EngineLockedMemory.wipe(wireData) },
                 onAdmitted: onAdmitted,
                 onChunk: { chunk in
                     switch chunk.kind {
@@ -542,6 +551,8 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 },
                 shouldCancel: { shouldCancel() || handle.drainCancelled.isFired }
             )
+        } catch EngineIPCClientError.engineReleaseMismatch {
+            throw Self.engineReleaseMismatchError
         } catch let inferErr as EngineInferError {
             throw APIError(
                 status: inferErr.status,
@@ -602,10 +613,18 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func relayBlindPrepare(_ request: ChatCompletionRequest, privacyClass: Bool) async throws -> RelayBlindPreparedRequest {
-        let wireData = try JSONEncoder().encode(ChatCompletionRequestWire(request, isPrivacyClass: privacyClass))
+        var encodedRequest = try JSONEncoder().encode(ChatCompletionRequestWire(request, isPrivacyClass: privacyClass))
+        let wireData = EngineLockedMemory.take(&encodedRequest)
+        defer { EngineLockedMemory.wipe(wireData) }
         let resp: EngineControlResponse
         do {
-            resp = try await client.control(action: "relay_blind_prepare", argumentsData: wireData)
+            resp = try await client.control(
+                action: "relay_blind_prepare",
+                argumentsData: wireData,
+                requireSameRelease: privacyClass
+            )
+        } catch EngineIPCClientError.engineReleaseMismatch {
+            throw Self.engineReleaseMismatchError
         } catch let EngineIPCClientError.controlFailed(code, message) {
             throw APIError(status: 503, message: message ?? "Relay-blind prepare failed", code: code ?? "relay_blind_provider_unsupported")
         }
@@ -650,6 +669,14 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     func unregisterInFlight(_ id: Int) {
         relayBlindContextByRegistrationID.removeValue(forKey: id)
     }
+
+    private static let engineReleaseMismatchError = APIError(
+        status: 503,
+        message: "Engine is not privacy-class eligible",
+        type: "server_error",
+        code: "privacy_class_unavailable",
+        inferenceRan: false
+    )
 
     private static func isIPCDisconnectError(_ error: Error) -> Bool {
         if let clientErr = error as? EngineIPCClientError {

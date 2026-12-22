@@ -2344,14 +2344,19 @@ struct AutotuneCommand: AsyncParsableCommand {
                 break
             }
         }
-        let receipt = try await Self.modelUpgradePrefetchReceipt(
-            catalog: inputs.candidate,
-            demandRank: inputs.demand.value,
-            rateCard: inputs.rateCard.value,
-            resolvedConfig: resolvedConfig,
-            configPath: config,
-            hardware: AutotuneRecommendHardware(fingerprint: fingerprint, hmacIdentity: identity)
-        )
+        let receipt = try await prefetchOnceIdle(
+            dependencies: dependencies,
+            waitForIdle: { await AutotuneModelUpgrade.waitForLocalProviderIdle(port: resolvedConfig.port) }
+        ) {
+            try await Self.modelUpgradePrefetchReceipt(
+                catalog: inputs.candidate,
+                demandRank: inputs.demand.value,
+                rateCard: inputs.rateCard.value,
+                resolvedConfig: resolvedConfig,
+                configPath: config,
+                hardware: AutotuneRecommendHardware(fingerprint: fingerprint, hmacIdentity: identity)
+            )
+        }
         guard let incumbentKey = AutotuneModelUpgrade.incumbentCatalogKey(config: resolvedConfig, catalog: inputs.candidate.value) else {
             throw ValidationError("model upgrade: the configured model has no signed catalog row")
         }
@@ -2383,6 +2388,26 @@ struct AutotuneCommand: AsyncParsableCommand {
                 )
             }
         }
+    }
+
+    /// R029 step 9: an unattended run downloads only after the provider has
+    /// been idle once. A provider that stays busy would fail the step 3 wait
+    /// too, and this run's downloads would then be removed and fetched again
+    /// on the next daily retry. An attended run downloads right away.
+    func prefetchOnceIdle<T>(
+        dependencies: AutotuneRunDependencies,
+        waitForIdle: () async -> Bool,
+        prefetch: () async throws -> T
+    ) async throws -> T {
+        if unattended {
+            guard await waitForIdle() else {
+                dependencies.writeStderr(
+                    "model_upgrade: the provider was not confirmed idle within \(AutotuneModelUpgrade.idleWaitCeilingSeconds) s; nothing was downloaded or stopped\n"
+                )
+                throw ExitCode(75)
+            }
+        }
+        return try await prefetch()
     }
 
     /// R029 step 3: the live provider is stopped only after it reports zero

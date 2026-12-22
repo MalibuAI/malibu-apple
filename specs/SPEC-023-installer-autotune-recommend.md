@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.62
+version: v0.22.63
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,11 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.63 (2026-12-22, Related: #2757)** — §9.4 `SPEC-023-R029` step 9:
+  an unattended run waits for the provider to be idle once before it
+  downloads anything, so a provider that is always busy no longer fetches
+  and removes the same models on every daily retry. The step 3 wait before
+  the stop is unchanged.
 - **v0.22.62 (2026-12-15, Related: #2801)** — §9.5 `SPEC-023-R030`
   serve first. `autotune --recommend --apply --serve-first` plans only rows
   that pass the pre-benchmark §5 gates, smallest `min_ram_gb` first, and
@@ -3805,6 +3810,10 @@ use it.
      selection that flips between input sets is retried daily, not every
      check. When the record cannot be written, the run exits 75 before
      anything is downloaded or stopped.
+   After these gates and before prefetch, the unattended run waits until the
+   provider is idle once, with the step 3 idle rule and 600-second limit. A
+   provider never confirmed idle ends the run with exit 75 and nothing
+   downloaded or stopped. The step 3 wait still applies before the stop.
    The installer and a manual `malibu-cli update` do not pass `--unattended`
    and are not staggered.
 

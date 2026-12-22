@@ -590,6 +590,44 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         }
     }
 
+    func testUnattendedRunDownloadsOnlyOnceTheProviderWasIdle() async throws {
+        let unattended = try AutotuneCommand.parse([
+            "--recommend", "--upgrade", "--apply", "--unattended", "--upgrade-parent-pid", "42",
+        ])
+        var events: [String] = []
+        var messages: [String] = []
+        var deps = AutotuneRunDependencies.production
+        deps.writeStderr = { messages.append($0) }
+
+        do {
+            try await unattended.prefetchOnceIdle(
+                dependencies: deps,
+                waitForIdle: { events.append("busy"); return false }
+            ) { events.append("download") }
+            XCTFail("expected exit 75")
+        } catch let exit as ExitCode {
+            XCTAssertEqual(exit.rawValue, 75)
+        }
+        XCTAssertEqual(events, ["busy"])
+        XCTAssertEqual(messages, ["model_upgrade: the provider was not confirmed idle within 600 s; nothing was downloaded or stopped\n"])
+
+        events = []
+        try await unattended.prefetchOnceIdle(
+            dependencies: deps,
+            waitForIdle: { events.append("idle"); return true }
+        ) { events.append("download") }
+        XCTAssertEqual(events, ["idle", "download"])
+    }
+
+    func testAttendedRunDownloadsWithoutWaitingForIdle() async throws {
+        let attended = try AutotuneCommand.parse(["--recommend", "--upgrade", "--apply"])
+        let value = try await attended.prefetchOnceIdle(
+            dependencies: .production,
+            waitForIdle: { XCTFail("an attended run waits only before the stop"); return false }
+        ) { "receipt" }
+        XCTAssertEqual(value, "receipt")
+    }
+
     func testBusyProviderIsNeverStopped() async throws {
         let command = try AutotuneCommand.parse(["--recommend", "--upgrade", "--apply"])
         var stopped = false

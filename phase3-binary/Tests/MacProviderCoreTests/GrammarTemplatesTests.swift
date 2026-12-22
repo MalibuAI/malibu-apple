@@ -209,7 +209,7 @@ final class GrammarTemplatesTests: XCTestCase {
     }
 
     func testMuseNestedJSONMarkupIsEscapedAndAllowed() throws {
-        let rawRequest = #"{"model":"Duckets/Muse-Glimmer-1.5-30B-MLX-4bit","messages":[{"role":"user","content":"test"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"payload":{"type":"object","properties":{"a\u003cb":{"type":"string","enum":["\u003cmarker>"]}}},"required":["payload"]}}}]}"#
+        let rawRequest = #"{"model":"Duckets/Muse-Glimmer-1.5-30B-MLX-4bit","messages":[{"role":"user","content":"test"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"payload":{"type":"object","properties":{"a\u003cb":{"type":"string","enum":["\u003cmarker>"]}}}},"required":["payload"]}}}]}"#
         let request = try ChatCompletionRequest.parse(data: Data(rawRequest.utf8))
         let grammar = try XCTUnwrap(GrammarTemplates.grammar(
             for: request, traits: RequestOutputTraits(toolGrammar: .muse)))
@@ -255,5 +255,68 @@ final class GrammarTemplatesTests: XCTestCase {
             + "<atem:parameter name=\"payload\">ok</atem:parameter>\n"
             + "</atem:invoke>\n</atem:function_calls>"
         XCTAssertTrue(try accepts(grammar, body))
+    }
+
+    private func museRequest(parameters: String, tool: String = "f", family: String = "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit") throws -> ChatCompletionRequest {
+        let raw = #"{"model":""# + family + #"","messages":[{"role":"user","content":"test"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":""#
+            + tool + #"","parameters":"# + parameters + #"}}]}"#
+        return try ChatCompletionRequest.parse(data: Data(raw.utf8))
+    }
+
+    /// One rule decides `null` for the guaranteed grammar and the parser.
+    func testMuseNullReadsEnumsAndBranches() throws {
+        func null(_ json: String) throws -> GrammarTemplates.MuseNull {
+            GrammarTemplates.museNull(try StrictJSONParser.parse(json))
+        }
+        XCTAssertEqual(try null(#"{"type":"string"}"#), .undeclared)
+        XCTAssertEqual(try null(#"{"type":["string","null"]}"#), .json)
+        XCTAssertEqual(try null(#"{"type":"string","nullable":true}"#), .json)
+        XCTAssertEqual(try null(#"{"type":["string","null"],"enum":["null","a"]}"#), .string)
+        XCTAssertEqual(try null(#"{"anyOf":[{"type":"string","enum":["a"]},{"type":"null"}]}"#), .json)
+        XCTAssertEqual(try null(#"{"anyOf":[{"type":"string","enum":["null"]},{"type":"null"}]}"#), .ambiguous)
+        XCTAssertEqual(try null(#"{"oneOf":[{"type":"string","const":"null"},{"enum":[null]}]}"#), .ambiguous)
+        for parameters in [
+            #"{"type":"object","properties":{"v":{"anyOf":[{"type":"string","enum":["null"]},{"type":"null"}]}}}"#,
+            #"{"type":"object","enum":[{"v":null},{"v":"null"}]}"#,
+            #"{"type":"object","enum":[{"v":5},{"v":"5"}]}"#,
+        ] {
+            XCTAssertThrowsError(try GrammarTemplates.grammar(
+                for: museRequest(parameters: parameters), traits: RequestOutputTraits(toolGrammar: .muse)), parameters)
+        }
+        XCTAssertNoThrow(try GrammarTemplates.grammar(
+            for: museRequest(parameters: #"{"type":"object","enum":[{"v":"5"},{"v":6}]}"#), traits: RequestOutputTraits(toolGrammar: .muse)))
+    }
+    /// Sixteen KiB of enum objects is checked in time linear in its size.
+    func testMuseObjectEnumChecksEachValueOnce() throws {
+        func compile(_ entries: [String]) throws {
+            let request = try museRequest(parameters: #"{"type":"object","enum":["# + entries.joined(separator: ",") + "]}")
+            _ = try GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .muse))
+        }
+        let started = Date()
+        try? compile((0..<1_200).map { #"{"a":"\#($0)"}"# })
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        XCTAssertThrowsError(try compile([#"{"a":"1"}"#, #"{"a":1}"#]))
+        XCTAssertNoThrow(try compile([#"{"a":"1"}"#, #"{"b":1}"#]))
+    }
+
+    /// The template decides the family: `self` is refused under any model
+    /// name, and other families keep it.
+    func testMuseReservedToolNameFollowsTheResolvedGrammar() throws {
+        let parameters = #"{"type":"object","properties":{}}"#
+        let request = try museRequest(parameters: parameters, tool: "self", family: "some/other")
+        XCTAssertThrowsError(try ToolSelectionPolicy.validateMuseToolNames(request))
+        XCTAssertThrowsError(try GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .muse)))
+        XCTAssertNoThrow(try GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .qwen)))
+    }
+
+    /// `<` is escaped only where Muse would read it as a channel marker.
+    func testOtherFamiliesWriteLessThanUnescaped() throws {
+        let raw = #"{"model":"m","messages":[{"role":"user","content":"t"}],"response_format":{"type":"json_schema","json_schema":{"name":"r","strict":true,"schema":{"type":"object","properties":{"v":{"type":"string","enum":["a<b"]}},"required":["v"],"additionalProperties":false}}}}"#
+        let request = try ChatCompletionRequest.parse(data: Data(raw.utf8))
+        let grammar = try XCTUnwrap(GrammarTemplates.grammar(for: request, traits: RequestOutputTraits(toolGrammar: .qwen)))
+        XCTAssertTrue(try accepts(grammar, #"{"v":"a<b"}"#))
+        XCTAssertThrowsError(try GrammarTemplates.grammar(
+            for: museRequest(parameters: #"{"type":"object","properties":{"v":{"type":"string","description":"a < b"}}}"#),
+            traits: RequestOutputTraits(toolGrammar: .glm)))
     }
 }

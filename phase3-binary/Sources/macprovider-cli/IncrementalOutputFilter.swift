@@ -212,10 +212,14 @@ extension ModelRuntime {
         /// (`StopScope.closeTag(for:)`).
         private var miniMaxAnswerLead = false
         private let counter = WorkCounter()
+        /// Muse rows with request stops: the stops run over the answer frames
+        /// of the text this filter gives without them.
+        private let museBase: IncrementalStreamFilter?
+        private var museStop: IncrementalMuseRequestStop
 
         /// UTF-8 bytes the filter has stripped or searched, summed over
         /// calls (test hook for the complexity guard).
-        var scannedUTF8: Int { counter.value }
+        var scannedUTF8: Int { counter.value + (museBase?.scannedUTF8 ?? 0) }
         /// Whole-text restarts (test observability).
         private(set) var restartCount = 0
         /// The longest uncommitted raw tail seen, in UTF-8 bytes.
@@ -225,6 +229,9 @@ extension ModelRuntime {
             self.stopTokenFilter = stopTokenFilter
             self.requestStops = requestStops.filter { !$0.isEmpty }
             self.mode = mode
+            museStop = IncrementalMuseRequestStop(requestStops: self.requestStops)
+            museBase = mode == .streamingSafePrefix(reasoningOpen: .afterMuseThink) && !self.requestStops.isEmpty
+                ? IncrementalStreamFilter(stopTokenFilter: stopTokenFilter, requestStops: [], mode: mode) : nil
             start()
         }
 
@@ -238,13 +245,9 @@ extension ModelRuntime {
         func update(_ text: String, unchangedPrefixUTF8: Int? = nil) -> (text: String, hitStop: Bool) {
             var raw = text
             raw.makeContiguousUTF8()
-            if case .streamingSafePrefix(.afterMuseThink) = mode,
-               requestStops.contains(where: { !$0.isEmpty }) {
-                previousRaw = raw
-                counter.value += raw.utf8.count
-                return ModelRuntime.streamingSafePrefix(
-                    raw, stopTokenFilter: stopTokenFilter, requestStops: requestStops,
-                    reasoningOpen: .afterMuseThink)
+            if let museBase {
+                let safe = museBase.update(raw, unchangedPrefixUTF8: unchangedPrefixUTF8).text
+                return ModelRuntime.museStreamingSafePrefix(safe, stops: &museStop)
             }
             let needed = dependentPrefixUTF8
             if needed > 0 {
@@ -1007,16 +1010,6 @@ struct IncrementalInklingReasoningSplit {
 /// A cut is committed where both neighbouring scalars always break graphemes
 /// and neither the raw text nor the committed result ends in the start of a
 /// tag (`endsInsideMarker`): no tag can then span the cut.
-struct IncrementalMuseReasoningSplit {
-    private var previous = ""
-    private let keepsReasoning: Bool
-    init(keepsReasoning: Bool = true) { self.keepsReasoning = keepsReasoning }
-    mutating func splitStreamingPrefix(_ text: String) -> ReasoningOutput.Split {
-        ReasoningOutput.Muse.splitStreamingPrefix(text)
-    }
-    var restartCount: Int { 0 }
-}
-
 struct IncrementalStrayTagRemoval {
     private var call = IncrementalFirstMatch(needle: ToolCallParser.toolCallOpen)
     private var previous = ""
@@ -1172,6 +1165,8 @@ struct IncrementalToolText {
     /// its marker, so no cut follows a `]` (the reduced text would start with
     /// the whole token and stream no prose).
     private let holdsAfterBracket: Bool
+    /// Muse: as `QuotedCallMarkup.Scanner`, each frame starts unquoted.
+    private let endsQuotingAtFrameBreak: Bool
     private var previous = ""
     private var cut = 0
     /// No cut is possible while the text's first `frozenThrough` bytes stay
@@ -1204,6 +1199,7 @@ struct IncrementalToolText {
         self.bracesMatter = bracesMatter
         self.qwenBareCalls = qwenBareCalls
         holdsAfterBracket = markers.contains(ToolCallParser.miniMaxMarker)
+        endsQuotingAtFrameBreak = markers.contains(ToolCallParser.museBlockOpen)
     }
 
     /// `kept + reduced` is `text`; the streamer gets `reduced`.
@@ -1321,7 +1317,13 @@ struct IncrementalToolText {
                 return
             }
             // Each committed segment is read once into the prose state.
-            for scalar in segment.unicodeScalars { proseAtCut.consume(scalar) }
+            var read = segment[...]
+            if endsQuotingAtFrameBreak,
+               let frame = segment.range(of: ReasoningOutput.Muse.frameBreak, options: [.literal, .backwards]) {
+                proseAtCut = QuotedCallMarkup.ProseState()
+                read = segment[frame.upperBound...]
+            }
+            for scalar in read.unicodeScalars { proseAtCut.consume(scalar) }
             cut += segment.utf8.count
             return
         }

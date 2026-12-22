@@ -1,10 +1,10 @@
 import Foundation
 import MacProviderCore
 
-/// SPEC-018 §3.1: Qwen and GLM call openers that the model wrote as quoted
+/// SPEC-018 §3.1: Qwen, GLM and Muse call openers that the model wrote as quoted
 /// text are data, not calls.
 ///
-/// Both reference templates write a call as its own markup after the
+/// The reference templates write a call as its own markup after the
 /// message text, never inside Markdown code or a quotation. An opener that
 /// sits inside Markdown code, on a blockquote line or inside an open
 /// quotation (`ProseState`) repeats call syntax from a prompt, document or
@@ -16,7 +16,10 @@ import MacProviderCore
 /// The marking is prefix-stable: whether an opener is quoted depends only on
 /// the text before it, so a streamed prefix and the final text agree.
 /// A genuine envelope (opener to its first close, or to the end) is copied
-/// as is: its arguments may hold code fences or quotes of their own.
+/// as is: its arguments may hold code fences or quotes of their own. A Muse
+/// opener begins one only when `MuseBlockReader` would read a block there, and
+/// it ends where that reader ends it. A Muse frame break ends every open
+/// quoting context: each frame is a message of its own.
 enum QuotedCallMarkup {
     struct Envelope {
         let open: [Unicode.Scalar]
@@ -33,7 +36,10 @@ enum QuotedCallMarkup {
         Envelope(ToolCallParser.functionOpen, ToolCallParser.functionClose),
     ]
     static let glmEnvelopes = [Envelope(ToolCallParser.toolCallOpen, "</tool_call>")]
+
     static let museEnvelopes = [Envelope(ToolCallParser.museBlockOpen, ToolCallParser.museBlockClose)]
+    static let museFrameBreak = Array(ReasoningOutput.Muse.frameBreak.unicodeScalars)
+    static let museInvokeOpen = Array(ToolCallParser.museInvokeOpen.unicodeScalars)
 
     static func envelopes(_ grammar: ToolCallGrammar?) -> [Envelope] {
         switch grammar {
@@ -265,22 +271,22 @@ enum QuotedCallMarkup {
         var quotedLevel = 0
         /// Inside a genuine envelope: its close. Its body is copied as is.
         var genuineClose: [Unicode.Scalar]?
+        /// Muse, just after an unquoted opener and any whitespace: the prose
+        /// state before the opener. The next text decides whether it opened a
+        /// block.
+        var stateBeforeOpener: ProseState?
+        /// Inside a genuine Muse block.
+        var museBlock: MuseATEMScan?
         var marked = false
         /// GLM: calls follow the message text on its last line.
         var callsFollowText = false
-        /// Muse ATEM block close is structural: literal `</atem:function_calls>`
-        /// inside a parameter value is data, not the envelope close.
-        let museStructuralClose: Bool
-        var museInParameter = false
-        let museParamOpenScalars = Array(ToolCallParser.museParamOpen.unicodeScalars)
-        let museParamCloseScalars = Array(ToolCallParser.museParamClose.unicodeScalars)
-        let museInvokeCloseScalars = Array(ToolCallParser.museInvokeClose.unicodeScalars)
+        let opensMuseBlocks: Bool
 
-        init(envelopes: [Envelope], state: ProseState, callsFollowText: Bool, muse: Bool = false) {
+        init(envelopes: [Envelope], state: ProseState, callsFollowText: Bool, opensMuseBlocks: Bool) {
+            self.opensMuseBlocks = opensMuseBlocks
             self.envelopes = envelopes
             self.state = state
             self.callsFollowText = callsFollowText
-            self.museStructuralClose = muse
         }
 
         /// Reads from `index` while it is below `limit`; a match at an
@@ -291,48 +297,51 @@ enum QuotedCallMarkup {
             var index = start
             while index < limit {
                 let scalar = scalars[index]
-                if let close = genuineClose {
-                    if museStructuralClose {
-                        if museInParameter {
-                            if QuotedCallMarkup.matches(museParamCloseScalars, scalars, at: index) {
-                                let after = index + museParamCloseScalars.count
-                                var next = after
-                                while next < scalars.count, scalars[next].properties.isWhitespace { next += 1 }
-                                let structural = next < scalars.count
-                                    && (QuotedCallMarkup.matches(museParamOpenScalars, scalars, at: next)
-                                        || QuotedCallMarkup.matches(museInvokeCloseScalars, scalars, at: next)
-                                        || QuotedCallMarkup.matches(close, scalars, at: next))
-                                if structural {
-                                    output.append(contentsOf: museParamCloseScalars)
-                                    museInParameter = false
-                                    index = after
-                                    continue
-                                }
-                            }
-                            output.append(scalar)
-                            index += 1
-                            continue
-                        }
-                        if QuotedCallMarkup.matches(museParamOpenScalars, scalars, at: index) {
-                            let cursor = index + museParamOpenScalars.count
-                            if let quote = scalars[cursor...].firstIndex(of: "\""),
-                               quote + 1 < scalars.count, scalars[quote + 1] == ">"
-                            {
-                                output.append(contentsOf: scalars[index...quote + 1])
-                                museInParameter = true
-                                index = quote + 2
-                                continue
-                            }
-                        }
+                if opensMuseBlocks, scalar == ControlTextShield.mark,
+                   QuotedCallMarkup.matches(QuotedCallMarkup.museFrameBreak, scalars, at: index) {
+                    state = ProseState()
+                    quotedClose = nil
+                    stateBeforeOpener = nil
+                    museBlock = nil
+                    output.append(contentsOf: QuotedCallMarkup.museFrameBreak)
+                    index += QuotedCallMarkup.museFrameBreak.count
+                    continue
+                }
+                if museBlock != nil {
+                    for byte in UTF8.encode(scalar)! { museBlock!.feed(byte) }
+                    output.append(scalar)
+                    index += 1
+                    if museBlock!.isClosed {
+                        state = state.afterEnvelope(endingWith: scalar)
+                        museBlock = nil
                     }
+                    continue
+                }
+                if let before = stateBeforeOpener,
+                   !(scalar.isASCII && MuseTagMatcher.isSpace(UInt8(scalar.value))) {
+                    stateBeforeOpener = nil
+                    if QuotedCallMarkup.matches(QuotedCallMarkup.museInvokeOpen, scalars, at: index) {
+                        state = before
+                        museBlock = MuseATEMScan(nameStart: 0)
+                        output.append(contentsOf: QuotedCallMarkup.museInvokeOpen)
+                        index += QuotedCallMarkup.museInvokeOpen.count
+                        continue
+                    }
+                    let close = QuotedCallMarkup.museEnvelopes[0].close
+                    if QuotedCallMarkup.matches(close, scalars, at: index) {
+                        state = before.afterEnvelope(endingWith: close[close.count - 1])
+                        output.append(contentsOf: close)
+                        index += close.count
+                        continue
+                    }
+                }
+                if let close = genuineClose {
                     if QuotedCallMarkup.matches(close, scalars, at: index) {
                         output.append(contentsOf: close)
                         state = state.afterEnvelope(endingWith: close[close.count - 1])
                         genuineClose = nil
-                        museInParameter = false
                         index += close.count
                     } else {
-                        state.consume(scalar)
                         output.append(scalar)
                         index += 1
                     }
@@ -363,6 +372,11 @@ enum QuotedCallMarkup {
                             quotedLevel = level
                         }
                         marked = true
+                    } else if opensMuseBlocks {
+                        output.append(contentsOf: envelope.open)
+                        quotedClose = nil
+                        stateBeforeOpener = state
+                        for part in envelope.open { state.consume(part) }
                     } else {
                         output.append(contentsOf: envelope.open)
                         quotedClose = nil
@@ -393,7 +407,8 @@ enum QuotedCallMarkup {
         guard !envelopes.isEmpty, text.unicodeScalars.contains("<") else { return text }
         let scalars = Array(text.unicodeScalars)
         var output = String.UnicodeScalarView()
-        var scanner = Scanner(envelopes: envelopes, state: start ?? ProseState(), callsFollowText: grammar == .glm, muse: grammar == .muse)
+        var scanner = Scanner(envelopes: envelopes, state: start ?? ProseState(), callsFollowText: grammar == .glm,
+                              opensMuseBlocks: grammar == .muse)
         var index = 0
         if start != nil, let first = scalars.first {
             output.append(first)
@@ -411,7 +426,7 @@ enum QuotedCallMarkup {
         private let envelopes: [Envelope]
         private let lookahead: Int
         private let callsFollowText: Bool
-        private let muse: Bool
+        private let opensMuseBlocks: Bool
         private var previous = ""
         private var start: ProseState?
         private var scanner: Scanner
@@ -423,15 +438,17 @@ enum QuotedCallMarkup {
             envelopes = QuotedCallMarkup.envelopes(grammar)
             lookahead = envelopes.flatMap { [$0.open.count, $0.close.count] }.max() ?? 0
             callsFollowText = grammar == .glm
-            muse = grammar == .muse
-            scanner = Scanner(envelopes: envelopes, state: ProseState(), callsFollowText: callsFollowText, muse: grammar == .muse)
+            opensMuseBlocks = grammar == .muse
+            scanner = Scanner(envelopes: envelopes, state: ProseState(), callsFollowText: callsFollowText,
+                              opensMuseBlocks: opensMuseBlocks)
         }
 
         func marking(_ text: String, start: ProseState? = nil) -> String {
             guard !envelopes.isEmpty else { return text }
             if start != self.start || !ModelRuntime.IncrementalStreamFilter.sharesPrefix(previous, text, utf8Count: verifiedUTF8) {
                 self.start = start
-                scanner = Scanner(envelopes: envelopes, state: start ?? ProseState(), callsFollowText: callsFollowText, muse: muse)
+                scanner = Scanner(envelopes: envelopes, state: start ?? ProseState(), callsFollowText: callsFollowText,
+                                  opensMuseBlocks: opensMuseBlocks)
                 committedUTF8 = 0
                 verifiedUTF8 = 0
                 output = String.UnicodeScalarView()

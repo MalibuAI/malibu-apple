@@ -81,7 +81,8 @@ Malibu has exactly two user surfaces. Put each feature on one of them.
      `LocalAPIHarnessCatalog.swift` (Claude Code, Codex, OpenCode, Pi,
      Hermes, Cursor).
      Buyers create their API key in the Console (`MalibuConsoleLink.keys`) and
-     paste it here; key management and budgets stay in the Console.
+     paste it here (Pi signs in with its own `/login malibu`); key management
+     and budgets stay in the Console.
   3. Local offline MLX chat.
 - **Never rebuild Console buyer screens in SwiftUI.** Deep-link to
   `https://malibu.tech/console/<tab>` instead through `MalibuConsoleLink`

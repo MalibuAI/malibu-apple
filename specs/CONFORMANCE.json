@@ -3914,6 +3914,8 @@
         "phase3-binary/Sources/macprovider-cli/ConversationCache.swift:commit",
         "phase3-binary/Sources/macprovider-cli/ModelRuntime.swift:conversationPromptSnapshotTokenCount",
         "phase3-binary/Sources/macprovider-cli/ModelRuntime.swift:prefillPromptSnapshot",
+        "phase3-binary/Sources/macprovider-cli/ModelRuntime.swift:promptSnapshotCacheMatchesLedger",
+        "phase3-binary/Sources/macprovider-cli/ModelRuntime.swift:serialConversationPromptSnapshotPolicy",
         "phase3-binary/Sources/macprovider-cli/ContinuousBatchScheduler.swift:promptSnapshotIsPending",
         "phase3-binary/Sources/macprovider-cli/DeepseekV4ContinuousBatchBackend.swift:snapshotPromptCache",
         "phase3-binary/Sources/macprovider-cli/PagedKVRuntimeBridge.swift:snapshotPromptCache"
@@ -3924,6 +3926,8 @@
         "phase3-binary/Tests/macprovider-cliTests/ConversationPromptSnapshotTests.swift:testUnflaggedRotatingAndPoolEntriesStillMiss",
         "phase3-binary/Tests/macprovider-cliTests/ConversationPromptSnapshotTests.swift:testDeepseekV4ResumedTurnMatchesFreshPrefillExactlyOnGPU",
         "phase3-binary/Tests/macprovider-cliTests/ConversationPromptSnapshotTests.swift:testGLM5NextResumedTurnMatchesFreshPrefill",
+        "phase3-binary/Tests/macprovider-cliTests/ConversationPromptSnapshotTests.swift:testMuseResumedSnapshotMatchesAFreshPrefillPastTheWindow",
+        "phase3-binary/Tests/macprovider-cliTests/ConversationKVQuantizationTests.swift:testMusePromptSnapshotLedgerChecksRotatingOffsets",
         "phase3-binary/Tests/macprovider-cliTests/ConversationCacheTests.swift:testPromptSnapshotIsCapturedByTheColdTier",
         "phase3-binary/Tests/macprovider-cliTests/PagedMLALatentCacheTests.swift:testPromptSnapshotConversionEqualsAndExtendsLikeTheStockCacheOnCPU",
         "phase3-binary/Tests/macprovider-cliTests/ConversationPromptSnapshotTests.swift:testContinuousBatchRowsKeepOnlyTheReferencePlanSnapshot",

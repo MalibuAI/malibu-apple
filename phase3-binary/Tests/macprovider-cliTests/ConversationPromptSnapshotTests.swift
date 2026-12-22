@@ -1089,6 +1089,85 @@ final class ConversationPromptSnapshotTests: XCTestCase {
         try configuration.validateModelConfiguration()
         return configuration
     }
+
+    /// A Muse turn resumed from a stored prompt snapshot, past the sliding
+    /// layers' window, runs the same chunks as a fresh prefill and gives the
+    /// same logits and tokens.
+    func testMuseResumedSnapshotMatchesAFreshPrefillPastTheWindow() async throws {
+        try Self.requireMetal()
+        try await Device.withDefaultDevice(.gpu) {
+            let model = try Self.tinyMuseGlimmer()
+            let context = ModelContext(configuration: .init(id: "muse"), model: model,
+                                       processor: FixtureProcessor(), tokenizer: NoMarkerTokenizer())
+            let conversations = makeConversationCacheForTest(config: .init(maxConversations: 8, maxTokens: 200_000, ttlSeconds: 900))
+            let step = 32
+            XCTAssertEqual(ModelRuntime.serialConversationPromptSnapshotPolicy(
+                model: model, tokenizer: NoMarkerTokenizer(), prefillStepSize: step), .referencePlanBoundary(step: step))
+            func prompt(_ range: Range<Int>, salt: Int) -> [Int32] { range.map { Int32(($0 * 7 + salt) % 120 + 1) } }
+            let first = prompt(0..<150, salt: 0)
+            let second = Array(first.prefix(145)) + prompt(145..<230, salt: 3)
+
+            /// The serving chunk plan (`generateParameters`).
+            func decode(_ tokens: [Int32], cache: [KVCache]) throws -> [Int] {
+                var iterator = try TokenIterator(
+                    input: LMInput(tokens: MLXArray(tokens)), model: model, cache: cache,
+                    parameters: GenerateParameters(maxTokens: 12, temperature: 0, prefill: .legacyRemainder(stepSize: step)))
+                var generated: [Int] = []
+                while generated.count < 12, let token = iterator.next() { generated.append(token) }
+                return generated
+            }
+            func run(_ tokens: [Int32], cache: [KVCache], from start: Int, lease: ConversationCacheLease) throws
+                -> (snapshot: ModelRuntime.SerialPromptSnapshot, tokens: [Int]) {
+                let snapshot = try ModelRuntime.prefillPromptSnapshot(
+                    lease: lease, cache: cache, promptTokenIds: tokens, start: start, context: context, prefillStepSize: step)
+                return (snapshot, try decode(Array(tokens[(snapshot.resumeAt ?? start)...]), cache: cache))
+            }
+            func begin(_ key: String, _ tokens: [Int32]) async throws -> ConversationCacheLease {
+                try Self.unwrap(await conversations.begin(conversationKey: key, incomingTokens: tokens, modelID: "muse", kvBits: nil))
+            }
+
+            let seedCache = try model.newCache(parameters: nil)
+            XCTAssertTrue(seedCache.contains { $0 is RotatingKVCache })
+            let seed = try await begin("conv:muse", first)
+            let stored = try run(first, cache: seedCache, from: 0, lease: seed).snapshot
+            XCTAssertEqual(stored.tokenCount, 128, "past the 64-token window")
+            let layers = try XCTUnwrap(stored.layers)
+            XCTAssertTrue(ModelRuntime.promptSnapshotCacheMatchesLedger(
+                layers, tokenCount: stored.tokenCount, checkRotatingOffsets: true))
+            await conversations.commit(
+                seed, cache: ConversationCacheLayers(layers, promptSnapshot: true), fullTokens: Array(first.prefix(stored.tokenCount)))
+
+            let warm = try await begin("conv:muse", second)
+            XCTAssertEqual(warm.cachedPromptTokens, 128)
+            let resumed = try run(second, cache: try XCTUnwrap(warm.reusableCache).layers, from: warm.lcp, lease: warm)
+            let cold = try await begin("conv:muse-cold", second)
+            XCTAssertNil(cold.reusableCache)
+            let fresh = try run(second, cache: try model.newCache(parameters: nil), from: 0, lease: cold)
+            XCTAssertEqual(resumed.snapshot.tokenCount, 224)
+            XCTAssertEqual(resumed.tokens, fresh.tokens)
+            XCTAssertEqual(resumed.tokens, try decode(second, cache: try model.newCache(parameters: nil)), "a keyless request")
+
+            let tail = MLXArray(Array(second[224...]))[.newAxis]
+            let resumedLogits = model(tail, cache: try XCTUnwrap(resumed.snapshot.layers))
+            let freshLogits = model(tail, cache: try XCTUnwrap(fresh.snapshot.layers))
+            XCTAssertTrue((resumedLogits .== freshLogits).all().item(Bool.self))
+            await conversations.abort(warm)
+            await conversations.abort(cold)
+        }
+    }
+
+    private static func tinyMuseGlimmer() throws -> MuseGlimmer {
+        let data = Data("""
+        {"model_type":"muse_glimmer","out_hidden_size":32,"projector_hidden_size":32,
+         "text_config":{"model_type":"muse_glimmer_text","vocab_size":128,"hidden_size":32,
+          "intermediate_size":64,"num_hidden_layers":4,"num_attention_heads":4,
+          "num_key_value_heads":2,"head_dim":16,"sliding_window":64},
+         "vision_config":{"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,
+          "num_hidden_layers":1,"pos_emb_height":4,"pos_emb_width":4}}
+        """.utf8)
+        let config = try JSONDecoder().decode(MuseGlimmerConfiguration.self, from: data)
+        return withRandomState(MLXRandom.RandomState(seed: 1)) { MuseGlimmer(config) }
+    }
 }
 
 private extension GLM5NextTextModel {

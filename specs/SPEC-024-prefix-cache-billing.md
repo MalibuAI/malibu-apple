@@ -1,8 +1,14 @@
 # SPEC-024 - Prefix-cache billing and provider-local cache isolation
 
-**Version:** 0.2.22 (2026-12-05, conversation keys scoped per credential)
+**Version:** 0.2.23 (2026-12-22, Muse-Glimmer serial prompt snapshots)
 **Status:** **Billing arithmetic (§4 ledger / §5 rate card / §6 formula) MOVED to SPEC-005 v0.6** (canonical). SPEC-024 **retains** the `cached_prompt_tokens` **wire field** (§3, a SPEC-002 addendum), the **buyer-visible** mirror field (§8, a SPEC-006 addendum), the fraud model (§7), and the provider-local cache-**isolation** baseline (§11–§16) — none of which SPEC-005 **re-owns** (SPEC-005 §5.3.1 does fold in the §14 coordinator cross-check *gates* as billing-eligibility rules, but SPEC-024 remains their canonical home).
 **Depends on:** SPEC-002 v1.5.2 (coordinator-provider wire), SPEC-004 v0.3.2 (sticky affinity; FR-SR-2 provider-visibility carve-out), SPEC-005 v0.6.10 (billing — the canonical owner of prefix-cache billing arithmetic, formula, ledger columns, and rate-card keys), SPEC-006 v0.9.39 (buyer API; §1.3 conversation-key derivation + survivability (b) carve-out + OpenAI nested usage), SPEC-008 v0.4.1 (Tier-2 trust; §2.2 invariant (b) carve-out permitting the provider-visible derived conversation_key), SPEC-018 v0.2.4 (tool calling)
+
+**Change log v0.2.23 (2026-12-22):**
+- **FR-CI2a.** Muse-Glimmer serial requests commit and reuse whole-stride prompt
+  snapshots: a sliding layer past its window cannot be rewound. The offset check
+  before a commit covers this family's sliding layers too, and now also runs on
+  the attention layers of every other family's serial prompt snapshot.
 
 **Change log v0.2.22 (2026-12-05):**
 - **§12 FR-CI5.** The shipped key derivation follows SPEC-006 v0.9.97 §1.3: the
@@ -601,6 +607,9 @@ their positions are:
   The unkeyed legacy-remainder plan and other Qwen models are unchanged.
   Client-supplied aliases MUST NOT select this policy. Role-marker recurrent
   checkpoints MUST NOT split this tuple's cold prefill chunks.
+- **Muse-Glimmer serial requests:** for configured prefill stride `P`,
+  `S = P · ⌊(N − 1) / P⌋`, in whole `P`-token forwards. The commit MUST be
+  refused unless every layer, the sliding ones included, is at offset `S`.
 `S` MUST be ≥ the LCP minimum, else nothing is committed. A snapshot entry MUST be reused only
 when the incoming prompt extends all `S` stored tokens (`LCP == S < N`, no trim); any other
 prompt is a **miss** (`prompt_snapshot_diverged` or `nothing_new`), and its layers are never

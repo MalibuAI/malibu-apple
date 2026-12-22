@@ -678,7 +678,7 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         record = released
         XCTAssertEqual(gate(at: nextCheck, feed: nextCheck), .proceed)
         XCTAssertNil(record?.releasedInputsKey)
-        guard case .retryLater = gate(at: nextCheck, feed: nextCheck) else { return XCTFail("the new attempt counts") }
+        guard case .retryLater = gate(at: nextCheck, feed: feed) else { return XCTFail("the new attempt counts") }
     }
 
     func testAttendedRunDownloadsWithoutWaitingForIdle() async throws {

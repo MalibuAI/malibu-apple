@@ -5,6 +5,44 @@ import NIOEmbedded
 import XCTest
 @testable import MalibuEngineProtocol
 
+private final class LockedReleaseLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var releases: [(contents: Data, cleared: Bool)] = []
+
+    @Sendable func record(_ contents: Data, _ cleared: Bool) {
+        lock.withLock { releases.append((contents, cleared)) }
+    }
+
+    var allCleared: Bool { lock.withLock { releases.allSatisfy(\.cleared) } }
+
+    func count(containing marker: Data) -> Int {
+        lock.withLock { releases.filter { $0.contents.range(of: marker) != nil }.count }
+    }
+}
+
+/// Copies outbound bytes at write time, before the encoder overwrites them.
+private final class OutboundWireRecorder: ChannelOutboundHandler, @unchecked Sendable {
+    typealias OutboundIn = ByteBuffer
+    private(set) var writes: [[UInt8]] = []
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        writes.append(Array(unwrapOutboundIn(data).readableBytesView))
+        context.write(data, promise: promise)
+    }
+}
+
+/// Holds a write open so a test decides when it finishes.
+private final class HeldWriteRecorder: ChannelOutboundHandler, @unchecked Sendable {
+    typealias OutboundIn = ByteBuffer
+    private(set) var buffer: ByteBuffer?
+    private(set) var promise: EventLoopPromise<Void>?
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        buffer = unwrapOutboundIn(data)
+        self.promise = promise
+    }
+}
+
 final class MalibuEngineProtocolTests: XCTestCase {
     private func makeTempDir() throws -> URL {
         // Darwin sockaddr_un.sun_path is limited to 104 bytes; use /tmp with a short suffix.
@@ -16,16 +54,13 @@ final class MalibuEngineProtocolTests: XCTestCase {
     func testFramingRoundTripAndBounds() throws {
         let channel = EmbeddedChannel()
         defer { _ = try? channel.finish() }
-        try channel.pipeline.addHandlers([
-            ByteToMessageHandler(EngineFrameDecoder()),
-            MessageToByteHandler(EngineFrameEncoder())
-        ]).wait()
+        let wire = OutboundWireRecorder()
+        try channel.pipeline.addHandlers([wire, EngineFrameDecoder(), EngineFrameEncoder()]).wait()
 
         let payload = Data("{\"hello\":\"world\"}".utf8)
         let frame = EngineWireFrame(streamID: 42, opcode: .inferChunk, flags: [.endOfStream], payload: payload)
         try channel.writeOutbound(frame)
-        var encoded: ByteBuffer = try XCTUnwrap(channel.readOutbound())
-        try channel.writeInbound(encoded)
+        try channel.writeInbound(channel.allocator.buffer(bytes: XCTUnwrap(wire.writes.first)))
         let decoded: EngineWireFrame = try XCTUnwrap(channel.readInbound())
         XCTAssertEqual(decoded, frame)
 
@@ -36,7 +71,193 @@ final class MalibuEngineProtocolTests: XCTestCase {
         bad.writeInteger(EngineFrameOpcode.ping.rawValue)
         bad.writeInteger(UInt8(0))
         XCTAssertThrowsError(try channel.writeInbound(bad))
-        encoded.clear()
+    }
+
+    func testDecoderReassemblesSplitAndCoalescedFramesAndOverwritesInput() throws {
+        let frames = [
+            EngineWireFrame(streamID: 1, opcode: .inferStart, payload: Data("first request body".utf8)),
+            EngineWireFrame(streamID: 2, opcode: .detachAck),
+            // `Data` stores up to 14 bytes inline, so cover both sides of that limit.
+            EngineWireFrame(streamID: 4, opcode: .ping, payload: Data([7])),
+            EngineWireFrame(streamID: 5, opcode: .ping, payload: Data(1...14)),
+            EngineWireFrame(streamID: 6, opcode: .ping, payload: Data(1...15)),
+            EngineWireFrame(streamID: 3, opcode: .inferChunk, flags: [.endOfStream], payload: Data(repeating: 0x5a, count: 40_000)),
+        ]
+        var wire: [UInt8] = []
+        for frame in frames {
+            withUnsafeBytes(of: UInt32(frame.payload.count).bigEndian) { wire += $0 }
+            withUnsafeBytes(of: frame.streamID.bigEndian) { wire += $0 }
+            wire += [frame.opcode.rawValue, frame.flags.rawValue]
+            wire += frame.payload
+        }
+        for size in [1, 13, 14, 15, 4_096, wire.count] {
+            let channel = EmbeddedChannel()
+            defer { _ = try? channel.finish() }
+            try channel.pipeline.addHandler(EngineFrameDecoder()).wait()
+            var decoded: [EngineWireFrame] = []
+            for start in stride(from: 0, to: wire.count, by: size) {
+                let input = channel.allocator.buffer(bytes: wire[start..<min(start + size, wire.count)])
+                try channel.writeInbound(input)
+                XCTAssertTrue(input.readableBytesView.allSatisfy { $0 == 0 }, "input not overwritten at size \(size)")
+                while let frame = try channel.readInbound(as: EngineWireFrame.self) {
+                    decoded.append(frame)
+                }
+            }
+            XCTAssertEqual(decoded, frames, "size \(size)")
+        }
+    }
+
+    func testDecoderOverwritesInputAndStopsAfterMalformedFrame() throws {
+        let channel = EmbeddedChannel()
+        defer { _ = try? channel.finish() }
+        try channel.pipeline.addHandler(EngineFrameDecoder()).wait()
+        var bad = channel.allocator.buffer(capacity: 32)
+        bad.writeInteger(UInt32(4))
+        bad.writeInteger(UInt64(1))
+        bad.writeInteger(UInt8(0xee))
+        bad.writeInteger(UInt8(0))
+        bad.writeString("body")
+        XCTAssertThrowsError(try channel.writeInbound(bad)) { error in
+            XCTAssertEqual(error as? EngineFramingError, .unknownOpcode(0xee))
+        }
+        XCTAssertTrue(bad.readableBytesView.allSatisfy { $0 == 0 })
+
+        var good = channel.allocator.buffer(capacity: 32)
+        good.writeInteger(UInt32(0))
+        good.writeInteger(UInt64(1))
+        good.writeInteger(EngineFrameOpcode.ping.rawValue)
+        good.writeInteger(UInt8(0))
+        try channel.writeInbound(good)
+        XCTAssertNil(try channel.readInbound(as: EngineWireFrame.self))
+        XCTAssertTrue(good.readableBytesView.allSatisfy { $0 == 0 })
+    }
+
+    func testEncoderOverwritesItsBufferOnlyAfterTheWriteFinishes() throws {
+        for fails in [false, true] {
+            let channel = EmbeddedChannel()
+            defer { _ = try? channel.finish() }
+            let holder = HeldWriteRecorder()
+            try channel.pipeline.addHandlers([holder, EngineFrameEncoder()]).wait()
+            let payload = Data("request body on the wire".utf8)
+            let done = channel.eventLoop.makePromise(of: Void.self)
+            channel.writeAndFlush(EngineWireFrame(streamID: 9, opcode: .inferStart, payload: payload), promise: done)
+            let buffer = try XCTUnwrap(holder.buffer)
+            XCTAssertEqual(Data(buffer.readableBytesView.dropFirst(EngineWireFrame.headerBytes)), payload)
+            if fails {
+                holder.promise?.fail(ChannelError.ioOnClosedChannel)
+                XCTAssertThrowsError(try done.futureResult.wait())
+            } else {
+                holder.promise?.succeed(())
+                try done.futureResult.wait()
+            }
+            XCTAssertEqual(buffer.readableBytes, EngineWireFrame.headerBytes + payload.count)
+            XCTAssertTrue(buffer.readableBytesView.allSatisfy { $0 == 0 })
+        }
+    }
+
+    func testBodyCarryingMessagesKeepTheExistingWireFormat() throws {
+        let bodies = (0...70).map { count in Data((0..<count).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 251) }) }
+            + [Data(repeating: 0xff, count: 5_000), Data("\"raw_request_json\":\"x\"".utf8)]
+        for body in bodies {
+            let request = EngineInferRequest(
+                controllerEpoch: 7,
+                tier: .paidMalibu,
+                isLocal: false,
+                stream: true,
+                requestID: "\"raw_request_json\":\"AAAA\"",
+                model: "org/model",
+                rawRequestJSON: body,
+                isRelayBlind: true,
+                isPrivacyClass: true
+            )
+            let encoded = try EngineJSONCodec.encode(request)
+            // An older peer reads the new bytes, and this code reads an older peer's bytes.
+            XCTAssertEqual(try JSONDecoder().decode(EngineInferRequest.self, from: encoded), request)
+            XCTAssertEqual(try EngineJSONCodec.decode(EngineInferRequest.self, from: JSONEncoder().encode(request)), request)
+            XCTAssertEqual(try EngineJSONCodec.decode(EngineInferRequest.self, from: encoded), request)
+
+            let control = EngineControlRequest(requestID: "r", controllerEpoch: 7, action: "a", argumentsJSON: body)
+            XCTAssertEqual(try JSONDecoder().decode(EngineControlRequest.self, from: EngineJSONCodec.encode(control)), control)
+            XCTAssertEqual(try EngineJSONCodec.decode(EngineControlRequest.self, from: JSONEncoder().encode(control)), control)
+            let response = EngineControlResponse(requestID: "r", ok: true, payloadJSON: body)
+            XCTAssertEqual(try JSONDecoder().decode(EngineControlResponse.self, from: EngineJSONCodec.encode(response)), response)
+            XCTAssertEqual(try EngineJSONCodec.decode(EngineControlResponse.self, from: JSONEncoder().encode(response)), response)
+        }
+        let empty = EngineControlRequest(requestID: "r", controllerEpoch: 7, action: "a")
+        XCTAssertEqual(try EngineJSONCodec.decode(EngineControlRequest.self, from: EngineJSONCodec.encode(empty)), empty)
+        let null = Data(#"{"request_id":"r","controller_epoch":7,"action":"a","arguments_json":null}"#.utf8)
+        XCTAssertEqual(try EngineJSONCodec.decode(EngineControlRequest.self, from: null), empty)
+        for bad in ["A", "AAA", "A===", "AA=A", "AA==AAAA", "A*AA", "AAA\\n", "AAAA"] {
+            let json = Data("{\"request_id\":\"r\",\"controller_epoch\":7,\"action\":\"a\",\"arguments_json\":\"\(bad)\"}".utf8)
+            if bad == "AAAA" {
+                XCTAssertNoThrow(try EngineJSONCodec.decode(EngineControlRequest.self, from: json))
+            } else {
+                XCTAssertThrowsError(try EngineJSONCodec.decode(EngineControlRequest.self, from: json), bad)
+            }
+        }
+        let unterminated = Data(#"{"request_id":"r","controller_epoch":7,"action":"a","arguments_json":"AAAA"#.utf8)
+        XCTAssertThrowsError(try EngineJSONCodec.decode(EngineControlRequest.self, from: unterminated))
+    }
+
+    func testLockedMemoryIsOverwrittenOnReleaseAndTakeClearsItsSource() throws {
+        let releases = LockedReleaseLog()
+        EngineLockedRegion.observeReleases(releases.record)
+        defer { EngineLockedRegion.observeReleases(nil) }
+        let marker = Data("release-marker-0123456789".utf8)
+
+        var held: Data? = EngineLockedMemory.makeData(count: marker.count) { $0.copyBytes(from: marker) }
+        var slice: Data? = held?.dropFirst(3)
+        held = nil
+        XCTAssertEqual(releases.count(containing: marker), 0, "freed while a slice is in use")
+        XCTAssertEqual(slice, marker.dropFirst(3))
+        slice = nil
+        XCTAssertEqual(releases.count(containing: marker), 1)
+
+        let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: marker.count, alignment: 1)
+        defer { storage.deallocate() }
+        storage.copyBytes(from: marker)
+        var source = Data(bytesNoCopy: storage.baseAddress!, count: marker.count, deallocator: .none)
+        XCTAssertEqual(EngineLockedMemory.take(&source), marker)
+        XCTAssertTrue(storage.allSatisfy { $0 == 0 })
+        XCTAssertTrue(releases.allCleared)
+    }
+
+    func testPartialFrameIsReleasedWhenTheChannelCloses() throws {
+        let releases = LockedReleaseLog()
+        EngineLockedRegion.observeReleases(releases.record)
+        defer { EngineLockedRegion.observeReleases(nil) }
+        let marker = Data("partial-frame-marker".utf8)
+        let decoder = EngineFrameDecoder()
+        let channel = EmbeddedChannel()
+        try channel.pipeline.addHandler(decoder).wait()
+        channel.pipeline.fireChannelActive()
+        var input = channel.allocator.buffer(capacity: 64)
+        input.writeInteger(UInt32(marker.count + 10))
+        input.writeInteger(UInt64(1))
+        input.writeInteger(EngineFrameOpcode.inferStart.rawValue)
+        input.writeInteger(UInt8(0))
+        input.writeBytes(marker)
+        try channel.writeInbound(input)
+        XCTAssertEqual(releases.count(containing: marker), 0)
+        channel.pipeline.fireChannelInactive()
+        XCTAssertEqual(releases.count(containing: marker), 1)
+        XCTAssertTrue(releases.allCleared)
+        withExtendedLifetime(decoder) {}
+        _ = try? channel.finish()
+    }
+
+    func testLockedMemoryMovesAndOverwritesEveryCopy() throws {
+        var source = Data("a prompt that must not stay behind".utf8)
+        let expected = Data("a prompt that must not stay behind".utf8)
+        let moved = EngineLockedMemory.take(&source)
+        XCTAssertTrue(source.isEmpty)
+        XCTAssertEqual(moved, expected)
+        let copy = moved
+        EngineLockedMemory.wipe(moved)
+        XCTAssertEqual(copy, Data(count: expected.count))
+        var nothing = Data()
+        XCTAssertTrue(EngineLockedMemory.take(&nothing).isEmpty)
+        EngineLockedMemory.wipe(nil)
     }
 
     func testAuditTokenVerificationRejectsUIDMismatchAndBadTeam() throws {
@@ -802,7 +1023,7 @@ final class MalibuEngineProtocolTests: XCTestCase {
         let decoder = EngineFrameDecoder(initialMaxPayloadBytes: 65_536)
         let channel = EmbeddedChannel()
         defer { _ = try? channel.finish() }
-        try channel.pipeline.addHandler(ByteToMessageHandler(decoder)).wait()
+        try channel.pipeline.addHandler(decoder).wait()
 
         // 65_537 bytes exceeds default pre-auth 64 KiB cap immediately on header inspection.
         var headerBuf = channel.allocator.buffer(capacity: 14)
@@ -818,7 +1039,7 @@ final class MalibuEngineProtocolTests: XCTestCase {
         let postAuthDecoder = EngineFrameDecoder(initialMaxPayloadBytes: 65_536)
         let postChannel = EmbeddedChannel()
         defer { _ = try? postChannel.finish() }
-        try postChannel.pipeline.addHandler(ByteToMessageHandler(postAuthDecoder)).wait()
+        try postChannel.pipeline.addHandler(postAuthDecoder).wait()
         postAuthDecoder.raiseMaxPayloadBytes(EngineWireFrame.maxPayloadBytes)
         let bigPayload = Data(repeating: 0x42, count: 70_000)
         var okBuf = postChannel.allocator.buffer(capacity: 14 + bigPayload.count)

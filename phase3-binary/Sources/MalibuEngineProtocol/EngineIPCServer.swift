@@ -113,6 +113,7 @@ private final class EngineServerConnectionState: @unchecked Sendable {
     var pendingEnginePID: Int = 0
     var pendingExpectedNonceHex: String?
     var pendingPrivacyEligible = false
+    var isSameRelease = false
     weak var frameDecoder: EngineFrameDecoder?
     private var streamEntries: [UInt64: EngineStreamEntry] = [:]
     private var earlyCancelledStreams: [UInt64] = []
@@ -232,6 +233,27 @@ public final class EngineIPCServer: @unchecked Sendable {
         lock.withLock { activeController?.peerIdentity }
     }
 
+    /// True when the attached CLI reports the same release version as this engine.
+    public var isActiveControllerSameRelease: Bool {
+        lock.withLock { activeController?.isSameRelease == true }
+    }
+
+    /// The snapshot as `activeController` may see it. See `snapshot(_:for:)`.
+    public func snapshotForActiveController(_ snapshot: EngineRuntimeSnapshot) -> EngineRuntimeSnapshot {
+        let controller = lock.withLock { activeController }
+        return Self.snapshot(snapshot, for: controller) ?? snapshot
+    }
+
+    /// A CLI from another release must not advertise privacy work that this engine would refuse.
+    private static func snapshot(
+        _ snapshot: EngineRuntimeSnapshot?,
+        for controller: EngineServerConnectionState?
+    ) -> EngineRuntimeSnapshot? {
+        guard let controller, !controller.isSameRelease, var masked = snapshot else { return snapshot }
+        masked.privacyEligible = false
+        return masked
+    }
+
     public init(
         socketURL: URL = EngineProtocolConstants.defaultSocketURL(),
         nonceURL: URL? = nil,
@@ -312,8 +334,8 @@ public final class EngineIPCServer: @unchecked Sendable {
                         }
                         let decoder = EngineFrameDecoder(initialMaxPayloadBytes: Self.maxPreAuthPayloadBytes)
                         return channel.pipeline.addHandlers([
-                            ByteToMessageHandler(decoder),
-                            MessageToByteHandler(EngineFrameEncoder()),
+                            decoder,
+                            EngineFrameEncoder(),
                             EngineIPCServerChannelHandler(server: self, decoder: decoder)
                         ])
                     }
@@ -385,7 +407,11 @@ public final class EngineIPCServer: @unchecked Sendable {
         }
         lock.unlock()
         guard let controller, controller.isHelloCompleted,
-              let payload = try? EngineJSONCodec.encode(event) else {
+              let payload = try? EngineJSONCodec.encode(EngineEventPush(
+                  kind: event.kind,
+                  snapshot: Self.snapshot(event.snapshot, for: controller),
+                  detailJSON: event.detailJSON
+              )) else {
             return
         }
         let frame = EngineWireFrame(
@@ -686,7 +712,10 @@ public final class EngineIPCServer: @unchecked Sendable {
 
         let challengeHex = EnginePeerAuthenticator.generateRandomHex(byteCount: 32)
         let enginePID = Int(getpid())
+        let engineBinaryVersion = delegate?.engineBinaryVersion ?? "dev"
+        state.isSameRelease = req.cliVersion == engineBinaryVersion
         let privacyEligible = peer1.isDeveloperIDSigned
+            && state.isSameRelease
             && mode.isDeveloperIDSigned
             && (delegate?.isEnginePrivacyEligible ?? false)
 
@@ -700,7 +729,7 @@ public final class EngineIPCServer: @unchecked Sendable {
             protocolVersion: EngineProtocolConstants.protocolVersion,
             serverChallengeHex: challengeHex,
             enginePID: enginePID,
-            engineBinaryVersion: delegate?.engineBinaryVersion ?? "dev",
+            engineBinaryVersion: engineBinaryVersion,
             engineDecodePathDigest: delegate?.engineDecodePathDigest,
             privacyEligible: privacyEligible
         )
@@ -821,7 +850,7 @@ public final class EngineIPCServer: @unchecked Sendable {
                             accepted: true,
                             controllerEpoch: epoch,
                             privacyEligible: privacyEligible,
-                            snapshot: snapshot,
+                            snapshot: Self.snapshot(snapshot, for: state),
                             serverNonceHex: expectedNonce
                         )
                         guard let data = try? EngineJSONCodec.encode(ack) else {
@@ -867,7 +896,10 @@ public final class EngineIPCServer: @unchecked Sendable {
                                       expectedGeneration: registeredSnapshotGen
                                   ),
                                   let eventPayload = try? EngineJSONCodec.encode(
-                                      EngineEventPush(kind: "snapshot", snapshot: refreshed)
+                                      EngineEventPush(
+                                          kind: "snapshot",
+                                          snapshot: Self.snapshot(refreshed, for: state)
+                                      )
                                   ) else {
                                 return
                             }

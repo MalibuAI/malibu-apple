@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import MacProviderCore
-import MalibuEngineProtocol
+@testable import MalibuEngineProtocol
 import NIO
 import NIOHTTP1
 import XCTest
@@ -379,6 +379,232 @@ final class EngineSplitPhase2Tests: XCTestCase {
         }
         XCTAssertEqual(delegate.inferredClasses, [])
         _ = try await runtime.relayBlindPrepare(request, privacyClass: false)
+    }
+
+    func testEngineAcceptsPrivacyWorkOnlyFromASignedCLIOfTheSameRelease() {
+        XCTAssertTrue(EngineServerBridge.controllerMayRequestPrivacyWork(isDeveloperIDSigned: true, isSameRelease: true))
+        for (signed, same) in [(true, false), (false, true), (nil, true), (true, nil)] as [(Bool?, Bool?)] {
+            XCTAssertFalse(EngineServerBridge.controllerMayRequestPrivacyWork(isDeveloperIDSigned: signed, isSameRelease: same))
+        }
+    }
+
+    func testEngineOverwritesRequestBytesAfterParsing() async throws {
+        let bridge = EngineServerBridge(
+            enginePort: 18080,
+            modelRuntime: try await ModelRuntime(modelID: nil),
+            providerStatus: ProviderStatus(
+                modelID: "mlx-community/Test-Model",
+                modelLoaded: true,
+                capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 1)
+            ),
+            kvDiskTier: nil,
+            admissionArbiter: EngineAdmissionArbiter(totalSlots: 1, reservedMalibuSlots: 1),
+            throughputEstimate: 0
+        )
+        let request = try ChatCompletionRequest.parse(
+            data: Data(#"{"model":"mlx-community/Test-Model","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        )
+        var first = try JSONEncoder().encode(ChatCompletionRequestWire(request, isPrivacyClass: false))
+        var second = first
+        let arguments = EngineLockedMemory.take(&first)
+        _ = await bridge.handleControlRequest(EngineControlRequest(
+            requestID: "p",
+            controllerEpoch: 1,
+            action: "relay_blind_prepare",
+            argumentsJSON: arguments
+        ))
+        XCTAssertTrue(arguments.allSatisfy { $0 == 0 })
+
+        let raw = EngineLockedMemory.take(&second)
+        _ = try? await bridge.runInferenceStream(
+            EngineInferRequest(
+                controllerEpoch: 1,
+                tier: .paidMalibu,
+                isLocal: false,
+                stream: false,
+                requestID: nil,
+                model: "mlx-community/Test-Model",
+                rawRequestJSON: raw
+            ),
+            streamID: 1,
+            onAdmitted: { _ in },
+            onChunk: { _ in },
+            shouldCancel: { false }
+        )
+        XCTAssertTrue(raw.allSatisfy { $0 == 0 })
+    }
+
+    func testClientOverwritesRequestBytesOnceSent() async throws {
+        final class Log: @unchecked Sendable {
+            private let lock = NSLock()
+            private var contents: [Data] = []
+            private var cleared = true
+            func add(_ data: Data, _ wasCleared: Bool) {
+                lock.withLock { contents.append(data); cleared = cleared && wasCleared }
+            }
+            func count(anyOf markers: [Data]) -> Int {
+                lock.withLock { contents.filter { item in markers.contains { item.range(of: $0) != nil } }.count }
+            }
+            var allCleared: Bool { lock.withLock { cleared } }
+        }
+        let log = Log()
+        EngineLockedRegion.observeReleases { log.add($0, $1) }
+        defer { EngineLockedRegion.observeReleases(nil) }
+        do {
+            let dir = try makeShortTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let server = EngineIPCServer(
+                socketURL: dir.appendingPathComponent("engine.sock"),
+                nonceURL: dir.appendingPathComponent("engine.nonce"),
+                expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+                localTeamIDOverride: .some(nil),
+                delegate: RequestClassRecordingDelegate.shared
+            )
+            try server.start()
+            defer { server.stop() }
+            let client = EngineIPCClient(
+                socketURL: dir.appendingPathComponent("engine.sock"),
+                nonceURL: dir.appendingPathComponent("engine.nonce"),
+                cliVersion: "1.8.320",
+                localTeamIDOverride: .some(nil)
+            )
+            let ack = try await client.connect()
+            let remote = RemoteEngineRuntime(
+                socketURL: dir.appendingPathComponent("engine.sock"),
+                cliVersion: "1.8.320",
+                initialSnapshot: ack.snapshot,
+                client: client
+            )
+            let request = try ChatCompletionRequest.parse(data: Data(
+                #"{"model":"mlx-community/Test-Model","messages":[{"role":"user","content":"client-marker-7731"}]}"#.utf8
+            ))
+            let prepared = try await remote.relayBlindPrepare(request, privacyClass: true)
+            _ = try await remote.stream(request, with: prepared.handle, shouldCancel: { false }, onChunk: { _ in })
+            await remote.detach(keepWarm: true)
+        }
+        // This engine stand-in never wipes, so its two decoded copies still hold the text when
+        // released. A third or fourth would be a copy that the client failed to overwrite.
+        let marker = Data("client-marker-7731".utf8)
+        // The marker inside base64, for each of the three ways it can align.
+        let encodedMarkers = (0..<3).map { offset in
+            Data((Data(count: offset) + marker).base64EncodedString().dropFirst(4).dropLast(4).utf8)
+        }
+        for _ in 0..<250 where log.count(anyOf: [marker]) < 2 || log.count(anyOf: encodedMarkers) < 2 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(log.count(anyOf: [marker]), 2)
+        // The same for the encoded requests: only the two frames that the engine received.
+        XCTAssertEqual(log.count(anyOf: encodedMarkers), 2)
+        XCTAssertTrue(log.allCleared)
+    }
+
+    func testPrivacyClassNeedsAnEngineFromTheSameRelease() async throws {
+        let request = try ChatCompletionRequest.parse(
+            data: Data(#"{"model":"mlx-community/Test-Model","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        )
+        for engineVersion in ["1.8.320", "1.8.319", "dev"] {
+            let sameRelease = engineVersion == "1.8.320"
+            let dir = try makeShortTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let sockURL = dir.appendingPathComponent("engine.sock")
+            let nonceURL = dir.appendingPathComponent("engine.nonce")
+            let delegate = RequestClassRecordingDelegate(engineBinaryVersion: engineVersion)
+            let server = EngineIPCServer(
+                socketURL: sockURL,
+                nonceURL: nonceURL,
+                expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+                localTeamIDOverride: .some(nil),
+                delegate: delegate
+            )
+            try server.start()
+            defer { server.stop() }
+            let client = EngineIPCClient(
+                socketURL: sockURL,
+                nonceURL: nonceURL,
+                cliVersion: "1.8.320",
+                localTeamIDOverride: .some(nil)
+            )
+            let ack = try await client.connect()
+            XCTAssertEqual(client.isAttachedEngineSameRelease, sameRelease)
+            XCTAssertEqual(server.isActiveControllerSameRelease, sameRelease)
+            let remote = RemoteEngineRuntime(
+                socketURL: sockURL,
+                cliVersion: "1.8.320",
+                initialSnapshot: ack.snapshot,
+                client: client
+            )
+            XCTAssertEqual(remote.isAttachedEnginePrivacyEligible, sameRelease)
+            // A CLI that reads only the snapshot must see the same answer.
+            XCTAssertEqual(ack.snapshot?.privacyEligible, sameRelease)
+            let current = await delegate.currentEngineSnapshot()
+            XCTAssertEqual(current.privacyEligible, true)
+            XCTAssertEqual(server.snapshotForActiveController(current).privacyEligible, sameRelease)
+
+            // Ordinary requests do not depend on the release.
+            let ordinary = try await remote.relayBlindPrepare(request, privacyClass: false)
+            _ = try await remote.stream(request, with: ordinary.handle, shouldCancel: { false }, onChunk: { _ in })
+            XCTAssertEqual(delegate.preparedClasses, [false])
+            XCTAssertEqual(delegate.inferredClasses, [false])
+            // An EHBP request has privacy provenance without being privacy class.
+            _ = try await remote.stream(
+                request.withIngestProvenance(.privacy),
+                with: ordinary.handle,
+                shouldCancel: { false },
+                onChunk: { _ in }
+            )
+            XCTAssertEqual(delegate.inferredClasses, [false, false])
+
+            if sameRelease {
+                _ = try await remote.relayBlindPrepare(request, privacyClass: true)
+                XCTAssertEqual(delegate.preparedClasses, [false, true])
+            } else {
+                do {
+                    _ = try await remote.relayBlindPrepare(request, privacyClass: true)
+                    XCTFail("expected a refusal for engine \(engineVersion)")
+                } catch let error as APIError {
+                    XCTAssertEqual(error.code, "privacy_class_unavailable")
+                }
+                do {
+                    _ = try await client.runInferenceStream(
+                        tier: .paidMalibu,
+                        isLocal: false,
+                        stream: false,
+                        requestID: nil,
+                        model: "mlx-community/Test-Model",
+                        rawRequestJSON: Data("{}".utf8),
+                        conversationKey: nil,
+                        conversationCacheOnly: false,
+                        ingestProvenance: "privacy",
+                        isRelayBlind: true,
+                        isPrivacyClass: true,
+                        requireSameRelease: true,
+                        onAdmitted: { _ in },
+                        onChunk: { _ in },
+                        shouldCancel: { false }
+                    )
+                    XCTFail("expected a refusal for engine \(engineVersion)")
+                } catch EngineIPCClientError.engineReleaseMismatch {
+                }
+                // Relay-blind privacy work is refused even when its prepared context is gone.
+                do {
+                    _ = try await remote.stream(
+                        request.withIngestProvenance(.privacy).withRelayBlind(true),
+                        with: ordinary.handle,
+                        shouldCancel: { false },
+                        onChunk: { _ in }
+                    )
+                    XCTFail("expected a refusal for engine \(engineVersion)")
+                } catch let error as APIError {
+                    XCTAssertEqual(error.code, "privacy_class_unavailable")
+                }
+                // Nothing reached the engine.
+                XCTAssertEqual(delegate.preparedClasses, [false])
+                XCTAssertEqual(delegate.inferredClasses, [false, false])
+            }
+            await remote.detach(keepWarm: true)
+            XCTAssertFalse(client.isAttachedEngineSameRelease)
+        }
     }
 
     func testProviderReleasePayloadTransactionActivatesAndRemovesOptionalMalibuEngine() throws {
@@ -2366,6 +2592,7 @@ private struct SplitPhase2NominalThermalProvider: ThermalStateProviding {
 }
 
 private final class SequenceSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchecked Sendable {
+    let engineBinaryVersion = "1.8.320"
     private let lock = NSLock()
     private var snapshots: [EngineRuntimeSnapshot]
     private var index = 0
@@ -2434,6 +2661,7 @@ private final class SplitPhase2LockedFlag: @unchecked Sendable {
 }
 
 private final class MockSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchecked Sendable {
+    let engineBinaryVersion = "1.8.320"
     private let kvPurgeUnavailable: Bool
     private let kvPurgeOKEntriesRemoved: Int?
     private let kvPurgeOKBytesFreed: Int?
@@ -2522,14 +2750,18 @@ private final class MockSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchec
 private final class RequestClassRecordingDelegate: EngineIPCServerDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let refusePrivacyClass: Bool
+    let engineBinaryVersion: String
     private let base = MockSplitPhase2IPCDelegate()
     private var prepared: [Bool] = []
     private var inferred: [Bool] = []
     private var inferredWire: [Bool] = []
 
-    init(refusePrivacyClass: Bool = false) {
+    init(refusePrivacyClass: Bool = false, engineBinaryVersion: String = "1.8.320") {
         self.refusePrivacyClass = refusePrivacyClass
+        self.engineBinaryVersion = engineBinaryVersion
     }
+
+    static let shared = RequestClassRecordingDelegate()
 
     var preparedClasses: [Bool] { lock.withLock { prepared } }
     var inferredClasses: [Bool] { lock.withLock { inferred } }
@@ -2605,6 +2837,7 @@ private final class RequestClassRecordingDelegate: EngineIPCServerDelegate, @unc
 }
 
 private final class SplitPhase2StreamingDelegate: EngineIPCServerDelegate, @unchecked Sendable {
+    let engineBinaryVersion = "1.8.320"
     func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
         EngineRuntimeSnapshot(
             instanceID: "eng-stream",

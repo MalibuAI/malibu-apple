@@ -2878,7 +2878,8 @@ actor InferenceRelay {
     }
 
     private static func jsonString(_ body: Any) throws -> String {
-        let data = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+        var data = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+        defer { PrivacyLockedBuffer.secureZero(&data) }
         return String(decoding: data, as: UTF8.self)
     }
 }

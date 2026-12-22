@@ -4357,6 +4357,13 @@ struct ServeCommand: AsyncParsableCommand {
                 let attachPrivacyRequired = forcedPrivacyRequired
                 let attachTargetResolver = targetResolver
                 let validateSnapshot: @Sendable (EngineRuntimeSnapshot?) async throws -> Void = { snap in
+                    // A dropped connection also clears the release. The reconnect path handles that.
+                    if attachPrivacyRequired, client.isConnected, !client.isAttachedEngineSameRelease {
+                        throw ValidationError(
+                            "attached malibu-engine is not from the same release as this macprovider-cli, "
+                                + "which privacy_class requires; restart malibu-engine"
+                        )
+                    }
                     try await Self.validateAttachedEngineSnapshot(
                         configuredModel: attachExpectedModel,
                         catalogModelID: attachCatalogModelID,
@@ -4382,11 +4389,15 @@ struct ServeCommand: AsyncParsableCommand {
                     await client.detach(keepWarm: true)
                     throw error
                 }
-                if privacyWasAutoEnrolled && (ack.snapshot?.privacyEligible != true) {
+                let engineReleaseMismatch = client.isConnected && !client.isAttachedEngineSameRelease
+                if privacyWasAutoEnrolled && (ack.snapshot?.privacyEligible != true || engineReleaseMismatch) {
+                    let reason = engineReleaseMismatch
+                        ? "attached_engine_release_mismatch"
+                        : "attached_engine_not_privacy_eligible"
                     resolved.privacyClassBeta = false
                     resolved.relayBlindEnabled = false
                     FileHandle.standardError.write(Data(
-                        "INFO privacy_class_auto_enrollment skipped reason=attached_engine_not_privacy_eligible\n".utf8
+                        "INFO privacy_class_auto_enrollment skipped reason=\(reason)\n".utf8
                     ))
                 }
                 let remote = RemoteEngineRuntime(

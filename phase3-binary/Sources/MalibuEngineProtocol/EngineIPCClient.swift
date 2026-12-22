@@ -10,6 +10,7 @@ public enum EngineIPCClientError: Error, CustomStringConvertible, Sendable {
     case controlTimeout
     case peerAuthFailed(String)
     case streamClosed
+    case engineReleaseMismatch
 
     public var description: String {
         switch self {
@@ -20,6 +21,7 @@ public enum EngineIPCClientError: Error, CustomStringConvertible, Sendable {
         case .controlTimeout: return "Engine control RPC timed out"
         case .peerAuthFailed(let detail): return "Engine peer verification failed: \(detail)"
         case .streamClosed: return "Engine IPC stream closed unexpectedly"
+        case .engineReleaseMismatch: return "Attached engine is not from the same release as this CLI"
         }
     }
 }
@@ -49,6 +51,7 @@ public final class EngineIPCClient: @unchecked Sendable {
     private var group: MultiThreadedEventLoopGroup?
     private var channel: Channel?
     private var controllerEpoch: UInt64 = 0
+    private var attachedEngineVersion: String?
     private var nextStreamID: UInt64 = 1
     private var cachedSnapshot: EngineRuntimeSnapshot?
     private var pendingHelloChallenge: CheckedContinuation<EngineHelloStepOutcome, Error>?
@@ -98,6 +101,12 @@ public final class EngineIPCClient: @unchecked Sendable {
         return controllerEpoch
     }
 
+    /// True while the attached engine, whose signature was verified on this
+    /// connection, reports the same release version as this CLI.
+    public var isAttachedEngineSameRelease: Bool {
+        lock.withLock { attachedEngineVersion == cliVersion }
+    }
+
     public var isConnected: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -120,12 +129,14 @@ public final class EngineIPCClient: @unchecked Sendable {
         }
 
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
+        // Only a small hello challenge is due before the engine's signature is verified.
+        let decoder = EngineFrameDecoder(initialMaxPayloadBytes: 64 * 1024)
         let bootstrap = ClientBootstrap(group: group)
             .channelInitializer { [weak self] channel in
                 guard let self else { return channel.close() }
                 return channel.pipeline.addHandlers([
-                    ByteToMessageHandler(EngineFrameDecoder()),
-                    MessageToByteHandler(EngineFrameEncoder()),
+                    decoder,
+                    EngineFrameEncoder(),
                     EngineIPCClientChannelHandler(client: self)
                 ])
             }
@@ -159,6 +170,9 @@ public final class EngineIPCClient: @unchecked Sendable {
             if !serverPeer.isDeveloperIDSigned, devNonce == nil {
                 throw EnginePeerAuthError.nonceMismatch
             }
+            try await connectedChannel.eventLoop.submit {
+                decoder.raiseMaxPayloadBytes(EngineWireFrame.maxPayloadBytes)
+            }.get()
         } catch {
             try? await connectedChannel.close().get()
             try? await group.shutdownGracefully()
@@ -169,9 +183,11 @@ public final class EngineIPCClient: @unchecked Sendable {
         self.intentionallyClosed = false
         self.group = group
         self.channel = connectedChannel
+        self.attachedEngineVersion = nil
         lock.unlock()
 
         let ack: EngineHelloAck
+        var engineVersion: String?
         do {
             let cliPID = Int(getpid())
             let clientNonceHex = EnginePeerAuthenticator.generateRandomHex(byteCount: 32)
@@ -224,6 +240,7 @@ public final class EngineIPCClient: @unchecked Sendable {
             case .rejectedAck(let earlyReject):
                 ack = earlyReject
             case .challenge(let challenge):
+                engineVersion = challenge.engineBinaryVersion
                 guard challenge.protocolVersion == EngineProtocolConstants.protocolVersion,
                       challenge.enginePID == Int(serverPeer.pid),
                       !challenge.serverChallengeHex.isEmpty else {
@@ -309,6 +326,9 @@ public final class EngineIPCClient: @unchecked Sendable {
 
         lock.lock()
         self.controllerEpoch = ack.controllerEpoch
+        if channel === connectedChannel {
+            self.attachedEngineVersion = engineVersion
+        }
         if let snap = ack.snapshot {
             updateCachedSnapshotIfNewer(snap)
         }
@@ -364,6 +384,7 @@ public final class EngineIPCClient: @unchecked Sendable {
         let activeGroup = group
         channel = nil
         group = nil
+        attachedEngineVersion = nil
         let helloChallengeCont = pendingHelloChallenge
         pendingHelloChallenge = nil
         let helloCont = pendingHello
@@ -405,6 +426,7 @@ public final class EngineIPCClient: @unchecked Sendable {
         action: String,
         argumentsData: Data? = nil,
         timeoutSeconds: TimeInterval = 15,
+        requireSameRelease: Bool = false,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) async throws -> EngineControlResponse {
         if shouldCancel?() == true || Task.isCancelled {
@@ -457,9 +479,15 @@ public final class EngineIPCClient: @unchecked Sendable {
                     continuation.resume(throwing: EngineIPCClientError.notConnected)
                     return
                 }
+                guard !requireSameRelease || attachedEngineVersion == cliVersion else {
+                    lock.unlock()
+                    continuation.resume(throwing: EngineIPCClientError.engineReleaseMismatch)
+                    return
+                }
                 pendingControl[reqID] = continuation
                 lock.unlock()
                 let promise = activeChannel.eventLoop.makePromise(of: Void.self)
+                promise.futureResult.whenComplete { _ in EngineLockedMemory.wipe(payload) }
                 promise.futureResult.whenFailure { [weak self] error in
                     _ = self?.resumeControl(reqID, with: .failure(error))
                 }
@@ -537,6 +565,8 @@ public final class EngineIPCClient: @unchecked Sendable {
         isRelayBlind: Bool,
         isPrivacyClass: Bool = false,
         expectedModelHash: String? = nil,
+        requireSameRelease: Bool = false,
+        onRequestEncoded: () -> Void = {},
         onAdmitted: @escaping @Sendable (EngineInferAdmitted) -> Void,
         onChunk: @escaping @Sendable (EngineInferChunk) -> Void,
         shouldCancel: @escaping @Sendable () -> Bool
@@ -567,6 +597,7 @@ public final class EngineIPCClient: @unchecked Sendable {
             expectedModelHash: expectedModelHash
         )
         let payload = try EngineJSONCodec.encode(wireReq)
+        onRequestEncoded()
 
         let cancelGate = StreamCancelOrderGate()
         let cancelTask = Task { [weak self] in
@@ -607,9 +638,15 @@ public final class EngineIPCClient: @unchecked Sendable {
                     continuation.resume(throwing: EngineIPCClientError.notConnected)
                     return
                 }
+                guard !requireSameRelease || attachedEngineVersion == cliVersion else {
+                    lock.unlock()
+                    continuation.resume(throwing: EngineIPCClientError.engineReleaseMismatch)
+                    return
+                }
                 activeStreams[streamID] = callbacks
                 lock.unlock()
                 let promise = activeChannel.eventLoop.makePromise(of: Void.self)
+                promise.futureResult.whenComplete { _ in EngineLockedMemory.wipe(payload) }
                 promise.futureResult.whenFailure { [weak self] error in
                     self?.finishStream(streamID, with: .failure(error))
                 }
@@ -769,6 +806,7 @@ public final class EngineIPCClient: @unchecked Sendable {
         lock.lock()
         let shouldNotifyDisconnect = !intentionallyClosed
         let onDisconnect = disconnectHandler
+        attachedEngineVersion = nil
         let helloChallengeCont = pendingHelloChallenge
         pendingHelloChallenge = nil
         let helloCont = pendingHello

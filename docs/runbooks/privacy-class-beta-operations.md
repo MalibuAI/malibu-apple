@@ -290,3 +290,5 @@ A pool-scoped response lists items 1 to 5 and adds a `pool` object: `pool_id`, t
 11. `relays_observe_sizes_timing_and_token_counts`
 12. `provider_identity_enrolled_on_first_attested_session`
 13. `coordinator_operator_signs_provider_identity_directory`
+
+`plaintext_proxy_or_subprocess_runtime_hop` covers a hop to a program other than Malibu's own signed provider processes. In split-engine mode the provider CLI passes the request to the signed `malibu-engine` process (SPEC-049-R009, §2.8).

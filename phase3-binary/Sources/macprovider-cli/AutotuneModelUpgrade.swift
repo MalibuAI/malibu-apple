@@ -1073,6 +1073,9 @@ enum AutotuneModelUpgrade {
         /// A later release or re-stamp cannot move the anchor past it; a run
         /// clears it.
         var pendingAnchor: Date?
+        /// Inputs whose last run passed the stagger and then gave its attempt
+        /// back (`releaseLatestAttempt`); the next run clears it.
+        var releasedInputsKey: String?
 
         enum CodingKeys: String, CodingKey {
             case binaryVersion = "binary_version"
@@ -1080,6 +1083,7 @@ enum AutotuneModelUpgrade {
             case attempts
             case keeps
             case pendingAnchor = "pending_anchor"
+            case releasedInputsKey = "released_inputs_key"
         }
 
         init(
@@ -1103,6 +1107,7 @@ enum AutotuneModelUpgrade {
             attempts = try c.decodeIfPresent([Attempt].self, forKey: .attempts) ?? []
             keeps = try c.decodeIfPresent([Attempt].self, forKey: .keeps) ?? []
             pendingAnchor = try c.decodeIfPresent(Date.self, forKey: .pendingAnchor)
+            releasedInputsKey = try c.decodeIfPresent(String.self, forKey: .releasedInputsKey)
         }
 
         mutating func recordKeep(inputsKey: String, at date: Date) {
@@ -1195,7 +1200,7 @@ enum AutotuneModelUpgrade {
             pendingAnchor: record.pendingAnchor,
             offset: staggerOffsetSeconds(providerKey: providerKey, inputsKey: key)
         )
-        if now < notBefore {
+        if now < notBefore, record.releasedInputsKey != key {
             if record.pendingAnchor == nil {
                 // Best effort: an unwritten anchor only loses the bound.
                 record.pendingAnchor = anchor
@@ -1211,12 +1216,28 @@ enum AutotuneModelUpgrade {
         }
         record.recordAttempt(inputsKey: key, at: now)
         record.pendingAnchor = nil
+        record.releasedInputsKey = nil
         do {
             try writeRecord(record)
         } catch {
             return .recordUnwritable(String(describing: error))
         }
         return .proceed
+    }
+
+    /// Takes back the attempt `unattendedGate` just recorded, for a run that
+    /// ended before it downloaded anything: the next check may try again
+    /// instead of waiting `unattendedRetrySeconds`. These inputs already
+    /// passed their stagger, so a re-stamped feed does not stagger them
+    /// again; any other inputs wait for their own offset as usual. Best
+    /// effort: an unwritten record only means a daily retry.
+    static func releaseLatestAttempt(
+        readRecord: () -> AttemptRecord? = { readAttempt() },
+        writeRecord: (AttemptRecord) throws -> Void = { try writeAttempt($0) }
+    ) {
+        guard var record = readRecord(), let released = record.attempts.popLast() else { return }
+        record.releasedInputsKey = released.inputsKey
+        try? writeRecord(record)
     }
 
     /// #2530 item 1.6: the stagger anchor, held at `pendingAnchor` when the

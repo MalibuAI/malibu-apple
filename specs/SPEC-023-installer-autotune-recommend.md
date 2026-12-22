@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.62
+version: v0.22.63
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,13 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.63 (2026-12-22, Related: #2757)** — §9.4 `SPEC-023-R029` step 9:
+  an unattended run waits for the provider to be idle once before it
+  downloads any model, so a provider that is always busy no longer fetches
+  and removes the same models on every daily retry. After that wait it
+  checks power, the operator pause and the provider's pid again. A run that
+  ends there does not count as the day's attempt. The step 3 wait before the
+  stop is unchanged.
 - **v0.22.62 (2026-12-15, Related: #2801)** — §9.5 `SPEC-023-R030`
   serve first. `autotune --recommend --apply --serve-first` plans only rows
   that pass the pre-benchmark §5 gates, smallest `min_ram_gb` first, and
@@ -3801,10 +3808,23 @@ use it.
    - **Retry.** Before prefetch the run records the inputs key and time in
      `~/.config/macprovider/model-upgrade-attempt.json`, which keeps the
      last 8 attempts. A later unattended run for an inputs key attempted
-     within 24 hours waits, so a failing prefetch, a busy provider or a
+     within 24 hours waits, so a failing prefetch, a provider busy at the
+     step 3 wait or a
      selection that flips between input sets is retried daily, not every
      check. When the record cannot be written, the run exits 75 before
      anything is downloaded or stopped.
+   After these gates and before prefetch, the unattended run waits until the
+   provider is idle once, with the step 3 idle rule and 600-second limit. A
+   provider never confirmed idle ends the run with exit 75 and nothing
+   downloaded or stopped. After the wait it reads the power source, the
+   persisted operator pause and the detected provider's pid again; on
+   battery power, when paused, or when the provider is not the
+   `--upgrade-parent-pid` process, it exits 75 with nothing downloaded or
+   stopped. A run that exits here takes its recorded attempt back and
+   records its inputs key as `released_inputs_key`, so the next check tries
+   the same inputs again without a second stagger. Any other inputs key is
+   staggered as usual, and the next run that proceeds clears the field. The
+   step 3 wait still applies before the stop.
    The installer and a manual `malibu-cli update` do not pass `--unattended`
    and are not staggered.
 
@@ -3847,7 +3867,7 @@ A fresh install MUST NOT wait for the full paid-yield sweep before it serves.
    no buyer request in flight or queued. The first upgrade run that commits its decision (switch or keep)
    stores the recommendation without the flag, as R029 does for a stale one;
    a run that fails before committing leaves the flag and retries under the
-   R029 once-a-day rule.
+   R029 step 9 rules.
 4. **Power.** The serve's unattended upgrade trigger MUST NOT start a check
    while the Mac runs on battery (suppression reason `on_battery`), whatever
    `pause_on_battery` says, and the unattended run MUST check again after its
@@ -4040,7 +4060,10 @@ a binary, so a rate-card-only or binary-only change also waits for the
 offset, but a provider already waiting keeps its earlier anchor; an unwritable attempt record stops the run, and an input set tried
 within 24 hours, even after a flip to another set, waits. A held upgrade lock
 or lifecycle lease, a persisted operator pause, or a provider never confirmed
-idle (a status error is not idle) exits 75 without a stop. This run's
+idle (a status error is not idle) exits 75 without a stop; an unattended run
+also downloads nothing before the provider was idle once, or when it finds
+battery power, a pause or another provider after that wait, and such an exit
+is retried at the next check while new inputs are still staggered. This run's
 unselected downloads are removed after a failed stop too. A keep writes state
 naming the incumbent, a challenger lacking the incumbent's signed CB or
 native-MTP admission is not switched to, a switch removes `draft_model`, and

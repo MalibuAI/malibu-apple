@@ -2224,7 +2224,8 @@ struct AutotuneCommand: AsyncParsableCommand {
     }
 
     /// SPEC-023-R029 in one process (`malibu-cli update`): freshness, pins,
-    /// prefetch while the incumbent serves, idle wait, then the R022-isolated
+    /// (unattended only) a first idle wait, prefetch while the incumbent
+    /// serves, the idle wait before the stop, then the R022-isolated
     /// benchmark and guarded apply over the verified artifacts only.
     private func runModelUpgrade(dependencies: AutotuneRunDependencies) async throws {
         // The run lock is already held (`acquireUpgradeRunLock`).
@@ -2344,14 +2345,29 @@ struct AutotuneCommand: AsyncParsableCommand {
                 break
             }
         }
-        let receipt = try await Self.modelUpgradePrefetchReceipt(
-            catalog: inputs.candidate,
-            demandRank: inputs.demand.value,
-            rateCard: inputs.rateCard.value,
-            resolvedConfig: resolvedConfig,
-            configPath: config,
-            hardware: AutotuneRecommendHardware(fingerprint: fingerprint, hmacIdentity: identity)
-        )
+        let receipt = try await prefetchOnceIdle(
+            dependencies: dependencies,
+            waitForIdle: { await AutotuneModelUpgrade.waitForLocalProviderIdle(port: resolvedConfig.port) },
+            refusalAfterWait: {
+                if SystemPowerSourceReporter().currentPowerSourceState() == .battery { return "on_battery" }
+                if AutotuneModelUpgrade.operatorPausePersisted() { return "operator_paused" }
+                return AutotuneModelUpgrade.providerMismatch(
+                    try dependencies.detectConflict(),
+                    expectedPID: upgradeParentPID,
+                    systemLaunchDaemonInstalled: AutotuneModelUpgrade.systemLaunchDaemonInstalled()
+                )
+            },
+            releaseAttempt: { AutotuneModelUpgrade.releaseLatestAttempt() }
+        ) {
+            try await Self.modelUpgradePrefetchReceipt(
+                catalog: inputs.candidate,
+                demandRank: inputs.demand.value,
+                rateCard: inputs.rateCard.value,
+                resolvedConfig: resolvedConfig,
+                configPath: config,
+                hardware: AutotuneRecommendHardware(fingerprint: fingerprint, hmacIdentity: identity)
+            )
+        }
         guard let incumbentKey = AutotuneModelUpgrade.incumbentCatalogKey(config: resolvedConfig, catalog: inputs.candidate.value) else {
             throw ValidationError("model upgrade: the configured model has no signed catalog row")
         }
@@ -2383,6 +2399,38 @@ struct AutotuneCommand: AsyncParsableCommand {
                 )
             }
         }
+    }
+
+    /// R029 step 9: an unattended run downloads only after the provider has
+    /// been idle once. A provider still busy after the download would fail the
+    /// step 3 wait, and this run's downloads would then be removed and fetched
+    /// again on the next daily retry. The wait can last minutes, so power, the
+    /// operator pause and the provider's identity are read again after it.
+    /// A run that ends here downloaded nothing, so `releaseAttempt` lets the
+    /// next check try again. An attended run downloads right away.
+    func prefetchOnceIdle<T>(
+        dependencies: AutotuneRunDependencies,
+        waitForIdle: () async -> Bool,
+        refusalAfterWait: () throws -> String?,
+        releaseAttempt: () -> Void,
+        prefetch: () async throws -> T
+    ) async throws -> T {
+        if unattended {
+            var mayDownload = false
+            defer { if !mayDownload { releaseAttempt() } }
+            guard await waitForIdle() else {
+                dependencies.writeStderr(
+                    "model_upgrade: the provider was not confirmed idle within \(AutotuneModelUpgrade.idleWaitCeilingSeconds) s; nothing was downloaded or stopped\n"
+                )
+                throw ExitCode(75)
+            }
+            if let reason = try refusalAfterWait() {
+                dependencies.writeStderr("model_upgrade: unattended check refused reason=\(reason); nothing was downloaded or stopped\n")
+                throw ExitCode(75)
+            }
+            mayDownload = true
+        }
+        return try await prefetch()
     }
 
     /// R029 step 3: the live provider is stopped only after it reports zero

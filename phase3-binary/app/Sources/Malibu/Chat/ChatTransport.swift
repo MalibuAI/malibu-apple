@@ -13,7 +13,7 @@ struct ChatEndpoint: Equatable, Sendable {
 
 enum ChatFailure: Error, LocalizedError, Equatable {
     case unavailable, upgradeRequired, modelChanged, unsupportedTools, preempted
-    case malformed, limit, timeout, http(Int), unsafePath, invalidTool, contextTooLong, ehbpUnavailable
+    case malformed, limit, timeout, http(Int), unsafePath, invalidTool, contextTooLong, ehbpUnavailable, imageRejected
     var errorDescription: String? {
         switch self {
         case .unavailable: return "Start a provider and load a model to chat on this Mac."
@@ -28,6 +28,7 @@ enum ChatFailure: Error, LocalizedError, Equatable {
         case .unsafePath: return "That file is unavailable within the selected folder. Symlinks, hard links and special files are not allowed."
         case .invalidTool: return "The model requested an invalid or unsupported tool."
         case .contextTooLong: return "This chat is longer than the model's context; start a new chat or continue with fewer turns."
+        case .imageRejected: return "The model on this Mac did not accept this image. It may be text-only. Switch to a vision model to send images."
         case .ehbpUnavailable: return "This model does not advertise EHBP encryption. Set EHBP to Automatic in Chat settings or choose an EHBP-capable model."
         }
     }
@@ -39,6 +40,9 @@ struct ChatCapability: Equatable, Sendable {
     let guaranteedTools: Bool
     /// From `/v1/status` `capacity.max_context_tokens`, when reported.
     var maxContextTokens: Int?
+    /// From `chat_completions.image_input`. Nil when the provider does not
+    /// say: an older version, or an external runtime that decides for itself.
+    var imageInput: Bool? = nil
     static func parse(capabilities: Data, status: Data) throws -> Self {
         guard let cap = try JSONSerialization.jsonObject(with: capabilities) as? [String: Any],
               let state = try JSONSerialization.jsonObject(with: status) as? [String: Any],
@@ -65,9 +69,11 @@ struct ChatCapability: Equatable, Sendable {
         else { throw ChatFailure.unavailable }
         let modes = responses["tool_choice_modes"] as? [String] ?? []
         let context = (state["capacity"] as? [String: Any])?["max_context_tokens"] as? Int
+        let chat = cap["chat_completions"] as? [String: Any]
         return Self(model: model, generation: responses["generation"] as? Int,
                     guaranteedTools: modes.contains("required"),
-                    maxContextTokens: context.flatMap { $0 > 0 ? $0 : nil })
+                    maxContextTokens: context.flatMap { $0 > 0 ? $0 : nil },
+                    imageInput: chat?["model"] as? String == model ? chat?["image_input"] as? Bool : nil)
     }
 }
 
@@ -322,6 +328,19 @@ final class LocalChatTransport: ChatTransport {
         }
         return data
     }
+    /// `request` is the body that was sent. Inside user text the key's closing
+    /// quote is escaped, so only a real image part matches.
+    nonisolated static func failure(status: Int, body: Data, request: Data) -> ChatFailure {
+        let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let code = (object?["error"] as? [String: Any])?["code"] as? String
+        if code == "local_preempted" { return .preempted }
+        if code == "context_length_exceeded" { return .contextTooLong }
+        // A vision model also rejects reserved image tokens in plain text with
+        // this code, so the request must have carried an image.
+        if status == 400, code == "unsupported_content_shape",
+           request.range(of: Data(#""image_url":"#.utf8)) != nil { return .imageRejected }
+        return .http(status)
+    }
     func complete(at endpoint: ChatEndpoint, body: Data,
                   onText: @escaping @MainActor (String) -> Void) async throws -> ChatCompletion {
         try await complete(at: endpoint, body: body, onText: onText, onReasoning: { _ in })
@@ -339,11 +358,7 @@ final class LocalChatTransport: ChatTransport {
                 guard data.count < 16 * 1024 else { throw ChatFailure.limit }
                 data.append(byte)
             }
-            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            let code = (object?["error"] as? [String: Any])?["code"] as? String
-            if code == "local_preempted" { throw ChatFailure.preempted }
-            if code == "context_length_exceeded" { throw ChatFailure.contextTooLong }
-            throw ChatFailure.http(http.statusCode)
+            throw Self.failure(status: http.statusCode, body: data, request: body)
         }
         guard http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("text/event-stream") == true
         else { throw ChatFailure.malformed }

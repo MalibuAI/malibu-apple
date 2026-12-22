@@ -1,6 +1,11 @@
 # SPEC-001 — Phase 3 Binary: Mac Provider Inference CLI
 
-**Version:** 1.9.70 (2026-12-15, a provider serves buyers only on external power)
+**Version:** 1.9.71 (2026-12-22, local capabilities report image input)
+
+**Change log v1.9.71 (2026-12-22, Related: #2754):** `GET /v1/capabilities`
+adds a `chat_completions` object whose `image_input` says whether local Chat
+Completions accepts images for the loaded model, so a local client can refuse
+an image before sending it. Additive; admission is unchanged.
 
 **Change log v1.9.70 (2026-12-15, Related: #2801):** §SPEC-001-R011: a
 serve that joins the network (has a coordinator client; the hold can start
@@ -2701,6 +2706,15 @@ Each model-dependent capability object MUST carry its own runtime-owned identity
 snapshot; clients MUST NOT combine capability fields from separately sampled
 model generations. Tool-choice modes MUST reflect the selected model/runtime's
 existing tool-selection policy.
+
+It MUST also expose a `chat_completions` object with `endpoint`, `available`,
+`model`, `generation` and `image_input`. `available`,
+`model` and `generation` follow the `responses` snapshot, so a runtime that reports `responses` unavailable (a shard group)
+reports the same here. `image_input` is `true` when the loaded
+model has a verified native image profile, `false` when this process serves the
+model without one, and `null` when the serving process cannot tell (an external
+or attached engine runtime, or no available model). Clients MUST treat `null` or
+a missing field as unknown, not as unsupported.
 
 For native `mlx_cache`, `text_formats` is `["text", "json_object", "json_schema"]`,
 `upstream_text_formats` is empty, and enforcement is

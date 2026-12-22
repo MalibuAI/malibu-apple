@@ -13,6 +13,9 @@ struct LocalResponsesCapabilities: Codable, Sendable {
     let textFormats: [String]
     let upstreamTextFormats: [String]
     let structuredOutputEnforcement: String
+    /// Whether local `/v1/chat/completions` accepts images for this model. Nil
+    /// when this process cannot tell: an external runtime decides for itself.
+    var imageInput: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case available, model, generation
@@ -21,6 +24,7 @@ struct LocalResponsesCapabilities: Codable, Sendable {
         case textFormats = "text_formats"
         case upstreamTextFormats = "upstream_text_formats"
         case structuredOutputEnforcement = "structured_output_enforcement"
+        case imageInput = "image_input"
     }
 
     static let unavailable = LocalResponsesCapabilities(
@@ -31,7 +35,7 @@ struct LocalResponsesCapabilities: Codable, Sendable {
     /// `toolSelectionModelID` is the runtime's exact tool-selection identity
     /// when it differs from the served `model` name (a configured catalog id).
     static func loaded(model: String, modelHash: String?, generation: Int?, runtime: String,
-                       toolSelectionModelID: String? = nil) -> Self {
+                       toolSelectionModelID: String? = nil, imageInput: Bool? = nil) -> Self {
         let native = runtime == "mlx_cache"
         return Self(
             available: true, model: model, modelHash: modelHash, generation: generation,
@@ -40,6 +44,7 @@ struct LocalResponsesCapabilities: Codable, Sendable {
             upstreamTextFormats: native ? [] : ["json_object", "json_schema"],
             structuredOutputEnforcement: native
                 ? "json_object_and_strict_json_schema_validated"
-                : "upstream_dependent")
+                : "upstream_dependent",
+            imageInput: imageInput)
     }
 }

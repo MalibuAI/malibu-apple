@@ -50,6 +50,7 @@ final class LocalResponsesCapabilitiesTests: XCTestCase {
         XCTAssertNil(value.model)
         XCTAssertNil(value.modelHash)
         XCTAssertNil(value.generation)
+        XCTAssertNil(value.imageInput)
         XCTAssertTrue(value.toolChoiceModes.isEmpty)
         XCTAssertTrue(value.textFormats.isEmpty)
         XCTAssertTrue(value.upstreamTextFormats.isEmpty)

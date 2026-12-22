@@ -2897,6 +2897,7 @@ final class ModelRuntimeSwapTests: XCTestCase {
         let capabilities = await runtime.localResponsesCapabilities()
         XCTAssertTrue(capabilities.available)
         XCTAssertEqual(capabilities.model, "model-b")
+        XCTAssertEqual(capabilities.imageInput, false)
 
         let providerStatus = ProviderStatus(modelID: "model-b", modelLoaded: false,
                                             capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 1))

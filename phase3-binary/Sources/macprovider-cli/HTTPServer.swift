@@ -1112,6 +1112,14 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     "queue_wait_ms": localUsage.queueWaitMS,
                     "preempted_error_code": "local_preempted",
                 ],
+                "chat_completions": [
+                    "endpoint": "/v1/chat/completions",
+                    "available": responses.available,
+                    "model": responses.model as Any? ?? NSNull(),
+                    "generation": responses.generation as Any? ?? NSNull(),
+                    // null when an external runtime decides for itself.
+                    "image_input": responses.imageInput as Any? ?? NSNull(),
+                ],
                 "messages": [
                     "endpoint": "/v1/messages", "stream": true, "stateless": true,
                     "available": responses.available,

@@ -213,11 +213,39 @@ final class ChatTransportTests: XCTestCase {
         let value: [String: Any] = ["choices": [["index": 0, "delta": delta, "finish_reason": reason as Any? ?? NSNull()]]]
         return String(data: try! JSONSerialization.data(withJSONObject: value), encoding: .utf8)!
     }
-    static func capability(modes: [String] = ["auto", "none", "required", "named"]) -> Data {
-        try! JSONSerialization.data(withJSONObject: [
+    func testImageInputIsReadOnlyForTheLoadedModel() throws {
+        func parsed(_ chat: [String: Any]?) throws -> Bool? {
+            try ChatCapability.parse(capabilities: Self.capability(chat: chat), status: Self.status()).imageInput
+        }
+        XCTAssertEqual(try parsed(["model": "fixture-model", "image_input": false]), false)
+        XCTAssertEqual(try parsed(["model": "fixture-model", "image_input": true]), true)
+        XCTAssertNil(try parsed(["model": "fixture-model", "image_input": NSNull()]))
+        XCTAssertNil(try parsed(["model": "another-model", "image_input": false]))
+        XCTAssertNil(try parsed(nil), "an older provider does not say")
+    }
+    func testRejectedImageGetsItsOwnMessage() throws {
+        func sent(_ content: Any) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["messages": [["role": "user", "content": content]]])
+        }
+        let image = try sent([["type": "image_url", "image_url": ["url": "data:image/png;base64,aaaa"]]])
+        let text = try sent(#"<|image_pad|> {"image_url": "x", "image_url":1}"#)
+        func failure(_ status: Int, _ code: String, request: Data? = nil) -> ChatFailure {
+            LocalChatTransport.failure(status: status, body: Data(#"{"error":{"code":"\#(code)"}}"#.utf8), request: request ?? image)
+        }
+        XCTAssertEqual(failure(400, "unsupported_content_shape", request: text), .http(400))
+        XCTAssertEqual(failure(400, "unsupported_content_shape"), .imageRejected)
+        XCTAssertEqual(failure(400, "invalid_request"), .http(400))
+        XCTAssertEqual(failure(503, "local_preempted"), .preempted)
+        XCTAssertEqual(failure(400, "context_length_exceeded"), .contextTooLong)
+        XCTAssertEqual(LocalChatTransport.failure(status: 500, body: Data(), request: image), .http(500))
+    }
+    static func capability(modes: [String] = ["auto", "none", "required", "named"], chat: [String: Any]? = nil) -> Data {
+        var value: [String: Any] = [
             "local_priority": ["capability": "local_chat_priority_v1", "billable": false, "heartbeat_counted": false, "priority": "customers_first", "preempted_error_code": "local_preempted"],
             "responses": ["available": true, "model": "fixture-model", "generation": 2, "tool_choice_modes": modes]
-        ])
+        ]
+        if let chat { value["chat_completions"] = chat }
+        return try! JSONSerialization.data(withJSONObject: value)
     }
     static func status(localUsage: Bool = true, loaded: Bool = true, model: String = "fixture-model",
                        releasedForPause: Bool? = nil) -> Data {

@@ -1,6 +1,10 @@
 # SPEC-025 — Native Mac App (signed `.dmg`, native Mac app with menu-bar presence)
 
-Status: DRAFT v0.52.0 · Owner: @Augustas11 · Target: 2026 Q3
+Status: DRAFT v0.52.1 · Owner: @Augustas11 · Target: 2026 Q3
+
+**Change log v0.52.1 (2026-12-22, Related: #2754):** R010: local Chat refuses
+an attached image before sending when the provider reports that the loaded
+model takes no images (SPEC-001 v1.9.71).
 
 **Change log v0.52.0 (2026-12-07, Related: #2717):**
 Decouples `Malibu.app` onto an independent Sparkle 2.6.4 auto-update track
@@ -1047,7 +1051,10 @@ projections (SPEC-044-R004), colour never the only signal.
   to a gateway. Before sending, it MUST verify `local_chat_priority_v1`
   and the actual loaded model from fresh provider capability/status data.
   Missing capability, model, or provider readiness MUST produce an actionable
-  unavailable state, never inferred support. Show the loaded model and
+  unavailable state, never inferred support. An attached image MUST be refused
+  before sending when `chat_completions.image_input` (SPEC-001) is `false`;
+  when it is `null` or missing, the image is sent, and a 400 with code
+  `unsupported_content_shape` MUST be shown as an image refusal. Show the loaded model and
   explain that conversation content stays on this Mac and customers keep
   priority. Stream incremental text and provide Stop. Cancellation, provider
   disconnect, malformed/oversized streams, model changes and

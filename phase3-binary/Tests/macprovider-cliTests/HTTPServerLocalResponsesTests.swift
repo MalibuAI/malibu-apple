@@ -296,6 +296,16 @@ final class HTTPServerLocalResponsesTests: XCTestCase {
                 let (statusData, _) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/v1/status")!)
                 let contract = try XCTUnwrap(self.object(statusData)["local_status_contract"] as? [String: Any])
                 XCTAssertTrue((contract["capabilities"] as? [String] ?? []).contains("local_anthropic_messages_v1"))
+                let chat = try XCTUnwrap(capabilities["chat_completions"] as? [String: Any])
+                XCTAssertEqual(chat["endpoint"] as? String, "/v1/chat/completions")
+                XCTAssertEqual(chat["available"] as? Bool, true)
+                XCTAssertEqual(chat["model"] as? String, "fixture-model")
+                XCTAssertEqual(chat["generation"] as? Int, 7)
+                if supported {
+                    XCTAssertEqual(chat["image_input"] as? Bool, false)
+                } else {
+                    XCTAssertTrue(chat["image_input"] is NSNull)
+                }
                 let responses = try XCTUnwrap(capabilities["responses"] as? [String: Any])
                 XCTAssertEqual(responses["available"] as? Bool, true)
                 XCTAssertEqual(responses["model"] as? String, "fixture-model")
@@ -451,7 +461,8 @@ private actor LocalResponsesRuntime: ModelRuntimeServing {
     }
     func localResponsesCapabilities() async -> LocalResponsesCapabilities {
         .loaded(model: "fixture-model", modelHash: "fixture-hash", generation: 7,
-                runtime: tokenUtilitiesSupported ? "mlx_cache" : "external_openai_loopback")
+                runtime: tokenUtilitiesSupported ? "mlx_cache" : "external_openai_loopback",
+                imageInput: tokenUtilitiesSupported ? false : nil)
     }
     func localTokenUtilityCapabilities() async -> LocalTokenUtilityCapabilities {
         LocalTokenUtilityCapabilities(model: "fixture-model", modelHash: nil, generation: 7,

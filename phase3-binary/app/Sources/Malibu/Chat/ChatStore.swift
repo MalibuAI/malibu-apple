@@ -606,7 +606,11 @@ final class ChatStore: ObservableObject {
         if case .network(let modelID) = route,
            let model = networkModels.first(where: { $0.id == modelID }),
            !model.supportsVision {
-            notice = "This model is text-only. Switch to a vision model to send images."
+            notice = ChatAttachmentIntake.textOnlyModelHint
+            return false
+        }
+        if case .thisMac = route, capability?.imageInput == false {
+            notice = ChatAttachmentIntake.textOnlyModelHint
             return false
         }
         return true

@@ -9802,7 +9802,8 @@ maxTokens: 1,
                            generation: selfCheckGeneration, runtime: "mlx_cache",
                            toolSelectionModelID: Self.toolSelectionModelID(
                                loadedModelID: target, configuredModelID: modelID,
-                               catalogModelIDAlias: catalogModelIDAlias))
+                               catalogModelIDAlias: catalogModelIDAlias),
+                           imageInput: nativeVisionSelectionModelID(for: target) != nil)
         }
         guard state == .ready else { return .unavailable }
         let snapshot = requestStartSnapshot()
@@ -9811,7 +9812,8 @@ maxTokens: 1,
         }
         return .loaded(model: model, modelHash: snapshot.modelHash,
                        generation: selfCheckGeneration, runtime: "mlx_cache",
-                       toolSelectionModelID: toolSelectionModelID(snapshot))
+                       toolSelectionModelID: toolSelectionModelID(snapshot),
+                       imageInput: snapshot.nativeVisionProfile != nil)
     }
 
     func localTokenUtilityCapabilities() async -> LocalTokenUtilityCapabilities {

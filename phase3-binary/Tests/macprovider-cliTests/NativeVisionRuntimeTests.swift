@@ -191,6 +191,15 @@ final class NativeVisionRuntimeTests: XCTestCase {
         XCTAssertTrue(input.images.isEmpty)
     }
 
+    func testVisionModelReleasedForAPauseStillReportsImageInput() async throws {
+        let runtime = runtime(profile: profile, calls: VisionGenerationCounter())
+        let released = try await runtime.releaseForOperatorPause()
+        XCTAssertTrue(released)
+        let capabilities = await runtime.localResponsesCapabilities()
+        XCTAssertTrue(capabilities.available)
+        XCTAssertEqual(capabilities.imageInput, true)
+    }
+
     func testReplacementWithdrawsVisionAndRetainsCapturedGeneration() async throws {
         let calls = VisionGenerationCounter()
         let runtime = runtime(profile: profile, calls: calls)

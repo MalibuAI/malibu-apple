@@ -64,6 +64,7 @@ enum ChatAttachmentIntake {
     static let countHint = "Only two images can be attached, up to 2 MB together."
     static let documentHint = "This document is too long to attach."
     static let unreadableHint = "This file could not be read as text or PDF."
+    static let textOnlyModelHint = "This model is text-only. Switch to a vision model to send images."
     static let agentImageHint = "Turn Agent mode off to send an image."
     static let mcpImageHint = "Remove MCP servers to send an image."
 

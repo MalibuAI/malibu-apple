@@ -780,6 +780,35 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertTrue(transport.bodies.isEmpty)
     }
 
+    func testTextOnlyLocalModelBlocksImageAttachments() async throws {
+        let transport = ControlledChatTransport()
+        transport.current = ChatCapability(model: "fixture", generation: 1, guaranteedTools: true, imageInput: false)
+        let store = ChatStore(transport: transport)
+        await store.refresh(port: 9042)
+        store.stageForEdit([ChatAttachment(id: UUID(), name: "a.png", imageDataURL: "data:image/png;base64,aaaa")])
+        store.send("look")
+        XCTAssertEqual(store.notice, ChatAttachmentIntake.textOnlyModelHint)
+        XCTAssertTrue(store.turns.isEmpty)
+        XCTAssertTrue(transport.bodies.isEmpty)
+        XCTAssertEqual(store.pendingAttachments.count, 1, "the image stays attached for a model switch")
+    }
+
+    func testVisionOrUnknownLocalModelSendsImageAttachments() async throws {
+        for imageInput in [true, nil] as [Bool?] {
+            let transport = ControlledChatTransport()
+            transport.current = ChatCapability(model: "fixture", generation: 1, guaranteedTools: true, imageInput: imageInput)
+            let store = ChatStore(transport: transport)
+            await store.refresh(port: 9042)
+            store.stageForEdit([ChatAttachment(id: UUID(), name: "a.png", imageDataURL: "data:image/png;base64,aaaa")])
+            store.send("look")
+            XCTAssertEqual(store.turns.count, 1)
+            try await waitUntil { transport.pending.count == 1 }
+            XCTAssertTrue(String(decoding: transport.bodies[0], as: UTF8.self).contains("image_url"))
+            transport.resolve(0, text: "seen")
+            try await waitUntil { !store.isRunning }
+        }
+    }
+
     func testTextOnlyNetworkModelAndWebSearchBlockImageAttachments() async throws {
         let transport = ControlledChatTransport()
         let gateway = FakeChatGateway()

@@ -120,7 +120,8 @@ final class ConversationKVQuantizationTests: XCTestCase {
             "a rotating layer is not an exact-offset layer")
     }
 
-    func testMuseLedgerChecksRotatingOffsets() {
+    func testMuseLedgerChecksRotatingOffsets() throws {
+        try requireMetallib()
         let selfLayer = RotatingKVCache(maxSize: 2048)
         let fullLayer = RotatingKVCache(maxSize: 8192)
         let token = MLXArray([Float(0)], [1, 1, 1, 1])
@@ -155,7 +156,8 @@ final class ConversationKVQuantizationTests: XCTestCase {
     /// its window and a full layer must both hold exactly that length. The
     /// snapshot commit refuses a copy at any other length instead of
     /// publishing a cache whose reuse would skip or repeat positions.
-    func testMusePromptSnapshotLedgerChecksRotatingOffsets() {
+    func testMusePromptSnapshotLedgerChecksRotatingOffsets() throws {
+        try requireMetallib()
         let sliding = RotatingKVCache(maxSize: 4)
         let token = MLXArray([Float(0)], [1, 1, 1, 1])
         for _ in 0 ..< 10 { _ = sliding.update(keys: token, values: token) }
@@ -178,7 +180,8 @@ final class ConversationKVQuantizationTests: XCTestCase {
             "a full layer off the snapshot ledger refuses the commit")
     }
 
-    func testMuseLedgerRefusesInexactRotatingRewindPastWindow() {
+    func testMuseLedgerRefusesInexactRotatingRewindPastWindow() throws {
+        try requireMetallib()
         let rotating = RotatingKVCache(maxSize: 4)
         let token = MLXArray([Float(0)], [1, 1, 1, 1])
         for _ in 0 ..< 6 { _ = rotating.update(keys: token, values: token) }

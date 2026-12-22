@@ -142,7 +142,7 @@ final class MuseGlimmerOutputTests: XCTestCase {
     func testMuseRejectsBlankExplicitHeader() {
         let split = ReasoningOutput.Muse.split("<|start|><|message|>hi")
         XCTAssertEqual(split.reasoning, "")
-        XCTAssertEqual(split.answer, "<|start|><|message|>hi")
+        XCTAssertEqual(split.answer, "hi")
     }
 
     func testMuseUnclosedAtemBlockDropsMarkupAndRecordsTruncatedCall() {
@@ -183,8 +183,7 @@ final class MuseGlimmerOutputTests: XCTestCase {
         XCTAssertEqual(ReasoningOutput.Muse.split("<|start|>assistant to=self").answer, "")
         XCTAssertEqual(ReasoningOutput.Muse.split("to=self").answer, "")
         XCTAssertEqual(ReasoningOutput.Muse.split("   ").answer, "   ")
-        let invalid = "<|start|>garbage<|message|>hi"
-        XCTAssertEqual(ReasoningOutput.Muse.split(invalid).answer, invalid)
+        XCTAssertEqual(ReasoningOutput.Muse.split("<|start|>garbage<|message|>hi").answer, "garbagehi")
         let split = ReasoningOutput.Muse.split(
             " to=self<|message|>plan<|eom|>\n<|start|>assistant to=user<|message|>answer<|eot|>")
         XCTAssertEqual(split.reasoning, "plan")

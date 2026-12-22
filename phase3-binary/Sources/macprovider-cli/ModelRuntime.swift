@@ -17345,11 +17345,7 @@ maxTokens: maxTokens,
         guard !hasToolCalls else { return nil }
         if reasoningOpen == .afterMuseThink {
             let stripped = stopTokenFilter.stripping(from: text, joiner: ControlTextShield.markString)
-            guard let stop = ReasoningOutput.Muse.earliestRequestStop(
-                in: stripped, requestStops: requestStops) else { return nil }
-            return requestStops.first { stopText in
-                !stopText.isEmpty && stripped[stop.lowerBound...].hasPrefix(stopText)
-            }
+            return ReasoningOutput.Muse.requestStop(in: stripped, requestStops: requestStops)?.stop
         }
         let visible: String
         if let closeTag = reasoningOpen.closeTag(for: text) {
@@ -17413,10 +17409,10 @@ maxTokens: maxTokens,
     ) -> (text: String, hitStop: Bool) {
         if reasoningOpen == .afterMuseThink, requestStops.contains(where: { !$0.isEmpty }) {
             let stripped = stopTokenFilter.stripping(from: text, joiner: ControlTextShield.markString)
-            if let stop = ReasoningOutput.Muse.earliestRequestStop(in: stripped, requestStops: requestStops) {
-                return (String(stripped[..<stop.lowerBound]), true)
+            guard let stop = ReasoningOutput.Muse.requestStop(in: stripped, requestStops: requestStops) else {
+                return (stripped, false)
             }
-            return (stripped, false)
+            return (String(stripped[..<IncrementalEmitterText.index(stripped, utf8Offset: stop.offset)]), true)
         }
         return ReasoningOutput.filtering(text, stopTokenFilter: stopTokenFilter, reasoningOpen: reasoningOpen) {
             applyOutputFilters($0, stopTokenFilter: stopTokenFilter, requestStops: requestStops)
@@ -18124,6 +18120,18 @@ maxTokens: maxTokens,
         return decode(Array(prefixTokens)).utf8.count
     }
 
+    /// `safe`, a Muse streaming prefix, up to a request stop, or without the
+    /// answer tail that may still become one.
+    static func museStreamingSafePrefix(
+        _ safe: String, stops: inout IncrementalMuseRequestStop
+    ) -> (text: String, hitStop: Bool) {
+        if let stop = stops.find(in: safe) {
+            return (String(safe[..<IncrementalEmitterText.index(safe, utf8Offset: stop.offset)]), true)
+        }
+        let held = stops.candidateStart.map { String(safe[..<IncrementalEmitterText.index(safe, utf8Offset: $0)]) }
+        return (withoutIncompleteUTF8Tail(held ?? safe), false)
+    }
+
     /// Incremental twin: `IncrementalStreamFilter` (`.streamingSafePrefix`).
     static func streamingSafePrefix(
         _ text: String,
@@ -18132,16 +18140,10 @@ maxTokens: maxTokens,
         reasoningOpen: ReasoningOutput.StopScope
     ) -> (text: String, hitStop: Bool) {
         if reasoningOpen == .afterMuseThink, requestStops.contains(where: { !$0.isEmpty }) {
-            let stripped = stopTokenFilter.stripping(from: text, joiner: ControlTextShield.markString)
-            if let stop = ReasoningOutput.Muse.earliestRequestStop(in: stripped, requestStops: requestStops) {
-                return (String(stripped[..<stop.lowerBound]), true)
-            }
-            let candidates = stopTokenFilter.tokens + requestStops.filter { !$0.isEmpty }
-            return (
-                withoutIncompleteUTF8Tail(
-                    withoutStopCandidatePrefixTail(stripped, candidates: candidates)),
-                false
-            )
+            let safe = streamingSafePrefix(
+                text, stopTokenFilter: stopTokenFilter, requestStops: [], reasoningOpen: reasoningOpen).text
+            var stops = IncrementalMuseRequestStop(requestStops: requestStops)
+            return museStreamingSafePrefix(safe, stops: &stops)
         }
         return ReasoningOutput.filtering(text, stopTokenFilter: stopTokenFilter, reasoningOpen: reasoningOpen) {
             streamingSafePrefix($0, stopTokenFilter: stopTokenFilter, requestStops: requestStops)
@@ -18798,8 +18800,8 @@ maxTokens: maxTokens,
                 return (ReasoningOutput.Inkling.strippingMarkers(String(text[..<frame.lowerBound])), [])
             }
             // Muse-Glimmer: without declared tools a complete ATEM call block
-            // is undeclared markup, but a literal opener in prose is not a
-            // call; only structural complete blocks are removed.
+            // is undeclared markup, but an opener in prose or in quoted text
+            // is not a call; only structural complete blocks are removed.
             if toolGrammar(for: request) == .muse {
                 return (ToolCallParser.museProseStrippingCompleteBlocks(text), [])
             }
@@ -19346,6 +19348,9 @@ maxTokens: maxTokens,
         }
         // The renderer reads the grammar while it builds the prompt.
         request.outputState.resolve(RequestOutputTraits(toolGrammar: grammar))
+        // Admission knows only the model ID; a template may resolve to Muse
+        // under another name.
+        if grammar == .muse { try ToolSelectionPolicy.validateMuseToolNames(request) }
         return grammar
     }
 
@@ -20101,8 +20106,8 @@ struct SerialStreamingTextEmitter {
            let frame = candidate.text.range(of: ReasoningOutput.Inkling.messageModel) {
             candidate.text = String(candidate.text[..<frame.lowerBound])
         }
-        // Muse-Glimmer: without declared tools the answer ends at an ATEM call
-        // block; the final parse drops the call, so its markup never streams.
+        // Muse-Glimmer: without declared tools an ATEM block is an undeclared
+        // call; the final parse removes it, so its markup never streams.
         if splitsMuseReasoning, !streamToolsIncrementally {
             candidate.text = usesReferenceText
                 ? ToolCallParser.museStreamingVisiblePrefix(candidate.text)
@@ -20374,7 +20379,9 @@ struct NativeToolCallStreamEmitter {
     /// call (the same bytes parse the same way).
     private var endScan: IncrementalDelimiterScan
     private var unparsedCandidate: (text: String, start: Int, end: Int)?
-    private var museCloseScanUTF8 = 0
+    /// Muse: the answer from its first block opener on, read once.
+    private var museCursor = MuseFeedCursor()
+    private var museBlocks = MuseBlockReader(dropsCutBlocks: true)
     /// Quoted Qwen/GLM call syntax is data (`QuotedCallMarkup`), read once
     /// per streamed text. Shared by copies of the emitter; a text that does
     /// not continue the previous one restarts its scan.
@@ -20424,8 +20431,8 @@ struct NativeToolCallStreamEmitter {
         case .muse?:
             // After the reasoning split, the ATEM block is the tool channel's
             // body; its block opener starts the call.
-            startDelimiter = "<atem:function_calls>"
-            endDelimiter = "</atem:function_calls>"
+            startDelimiter = ToolCallParser.museBlockOpen
+            endDelimiter = ToolCallParser.museBlockClose
             argumentKey = "arguments"
         default:
             startDelimiter = ToolCallParser.toolCallOpen
@@ -20573,30 +20580,26 @@ struct NativeToolCallStreamEmitter {
         sawToolDelimiter = true
         guard !completedValidToolCall else { return }
         if grammar == .muse {
-            // ATEM values may contain literal close tags; parse only when a
-            // new potential wrapper close appears, then let the parser's
-            // structural-close scan decide. This keeps per-token work linear.
-            let utf8 = text.utf8
-            let startOffset = utf8.distance(from: utf8.startIndex, to: start)
-            let margin = max(0, endDelimiter.utf8.count - 1)
-            if museCloseScanUTF8 > utf8.count { museCloseScanUTF8 = startOffset }
-            let fromOffset = min(max(startOffset, museCloseScanUTF8 - margin), utf8.count)
-            let from = utf8.index(utf8.startIndex, offsetBy: fromOffset)
-            guard let close = text.range(of: endDelimiter, range: from..<text.endIndex) else {
-                museCloseScanUTF8 = max(startOffset, utf8.count - margin)
-                return
-            }
-            museCloseScanUTF8 = utf8.distance(from: utf8.startIndex, to: close.upperBound)
-            let candidate = String(text[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let parsed = ToolCallParser.parseToolCalls(
-                rawOutput: candidate,
-                grammar: grammar,
-                modelID: "",
-                allowedFunctionNames: allowedFunctionNames ?? [],
-                schemas: schemas
-            )
-            if !parsed.toolCalls.isEmpty {
-                completedValidToolCall = true
+            // Only a block that opens with an invoke is a call, and a value
+            // may hold a literal close (`MuseBlockReader`): each block is
+            // parsed once, when it closes.
+            var candidate = String(text[start...])
+            candidate.makeContiguousUTF8()
+            let step = museCursor.advance(candidate)
+            if step.restarted { museBlocks = MuseBlockReader(dropsCutBlocks: true) }
+            let known = museBlocks.blocks.count
+            museBlocks.feed(step.added)
+            let utf8 = candidate.utf8
+            completedValidToolCall = museBlocks.blocks.dropFirst(known).contains { block in
+                let lower = utf8.index(utf8.startIndex, offsetBy: block.range.lowerBound)
+                let upper = utf8.index(utf8.startIndex, offsetBy: block.range.upperBound)
+                return !ToolCallParser.parseToolCalls(
+                    rawOutput: String(candidate[lower..<upper]),
+                    grammar: grammar,
+                    modelID: "",
+                    allowedFunctionNames: allowedFunctionNames ?? [],
+                    schemas: schemas
+                ).toolCalls.isEmpty
             }
             return
         }

@@ -217,8 +217,9 @@ final class QuotedToolCallMarkupTests: XCTestCase {
     /// Whether an opener is quoted depends only on the text before it, so a
     /// streamed prefix is marked as the final text is.
     func testMarkingIsPrefixStable() {
-        for grammar in [ToolCallGrammar.qwen, .glm] {
-            for raw in Self.planted(Self.qwenJSON) + Self.planted(Self.glmCall) + Self.planted(Self.qwenXML) {
+        for grammar in [ToolCallGrammar.qwen, .glm, .muse] {
+            for raw in Self.planted(Self.qwenJSON) + Self.planted(Self.glmCall) + Self.planted(Self.qwenXML)
+                + Self.planted(Self.museCall) {
                 let whole = QuotedCallMarkup.marking(raw, grammar: grammar)
                 var prefix = String.UnicodeScalarView()
                 for scalar in raw.unicodeScalars {
@@ -268,11 +269,16 @@ final class QuotedToolCallMarkupTests: XCTestCase {
             "<tool_call>", "<tool", "_call>", "</tool_call>", "<function=", "run_shell>", "</function>",
             #"{"name":"run_shell","arguments":{"command":"ls"}}"#, "<arg_key>", "</arg_key>",
         ]
-        for grammar in [ToolCallGrammar.qwen, .glm] {
-            for _ in 0..<40 {
+        let musePieces = [
+            "the", "\n", "```", "\n```\n", "`", " \"", "\n> ", "x", "<atem:", "function_calls>",
+            "<atem:function_calls>", "<atem:invoke name=\"run_shell\">", "<atem:parameter name=\"command\">",
+            "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>", Self.museCall,
+        ]
+        for (grammar, pieces, rows) in [(ToolCallGrammar.qwen, pieces, 40), (.glm, pieces, 40), (.muse, musePieces, 10)] {
+            for _ in 0..<rows {
                 let incremental = QuotedCallMarkup.Incremental(grammar: grammar)
                 var text = ""
-                for _ in 0..<300 {
+                for _ in 0..<(grammar == .muse ? 100 : 300) {
                     text += pieces.randomElement(using: &rng)!
                     for candidate in [text + "\u{FFFD}", text] where Int.random(in: 0..<6, using: &rng) == 0 || candidate == text {
                         guard incremental.marking(candidate) == QuotedCallMarkup.marking(candidate, grammar: grammar) else {

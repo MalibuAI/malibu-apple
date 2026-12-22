@@ -10,9 +10,11 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 - **v0.22.63 (2026-12-22, Related: #2757)** — §9.4 `SPEC-023-R029` step 9:
   an unattended run waits for the provider to be idle once before it
-  downloads anything, so a provider that is always busy no longer fetches
-  and removes the same models on every daily retry. The step 3 wait before
-  the stop is unchanged.
+  downloads any model, so a provider that is always busy no longer fetches
+  and removes the same models on every daily retry. After that wait it
+  checks power, the operator pause and the provider's pid again. A run that
+  ends there does not count as the day's attempt. The step 3 wait before the
+  stop is unchanged.
 - **v0.22.62 (2026-12-15, Related: #2801)** — §9.5 `SPEC-023-R030`
   serve first. `autotune --recommend --apply --serve-first` plans only rows
   that pass the pre-benchmark §5 gates, smallest `min_ram_gb` first, and
@@ -3806,14 +3808,21 @@ use it.
    - **Retry.** Before prefetch the run records the inputs key and time in
      `~/.config/macprovider/model-upgrade-attempt.json`, which keeps the
      last 8 attempts. A later unattended run for an inputs key attempted
-     within 24 hours waits, so a failing prefetch, a busy provider or a
+     within 24 hours waits, so a failing prefetch, a provider busy at the
+     step 3 wait or a
      selection that flips between input sets is retried daily, not every
      check. When the record cannot be written, the run exits 75 before
      anything is downloaded or stopped.
    After these gates and before prefetch, the unattended run waits until the
    provider is idle once, with the step 3 idle rule and 600-second limit. A
    provider never confirmed idle ends the run with exit 75 and nothing
-   downloaded or stopped. The step 3 wait still applies before the stop.
+   downloaded or stopped. After the wait it reads the power source, the
+   persisted operator pause and the detected provider's pid again; on
+   battery power, when paused, or when the provider is not the
+   `--upgrade-parent-pid` process, it exits 75 with nothing downloaded or
+   stopped. A run that ends here takes its recorded attempt back and keeps
+   the stagger anchor it proceeded on, so the next check tries again. The
+   step 3 wait still applies before the stop.
    The installer and a manual `malibu-cli update` do not pass `--unattended`
    and are not staggered.
 
@@ -4049,7 +4058,9 @@ a binary, so a rate-card-only or binary-only change also waits for the
 offset, but a provider already waiting keeps its earlier anchor; an unwritable attempt record stops the run, and an input set tried
 within 24 hours, even after a flip to another set, waits. A held upgrade lock
 or lifecycle lease, a persisted operator pause, or a provider never confirmed
-idle (a status error is not idle) exits 75 without a stop. This run's
+idle (a status error is not idle) exits 75 without a stop; an unattended run
+also downloads nothing before the provider was idle once, or when it finds
+battery power, a pause or another provider after that wait. This run's
 unselected downloads are removed after a failed stop too. A keep writes state
 naming the incumbent, a challenger lacking the incumbent's signed CB or
 native-MTP admission is not switched to, a switch removes `draft_model`, and

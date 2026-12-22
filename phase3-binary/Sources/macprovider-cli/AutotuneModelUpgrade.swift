@@ -1219,6 +1219,24 @@ enum AutotuneModelUpgrade {
         return .proceed
     }
 
+    /// Takes back the attempt `unattendedGate` just recorded, for a run that
+    /// ended before it downloaded anything: the next check may try again
+    /// instead of waiting `unattendedRetrySeconds`. The anchor that let the
+    /// run proceed is kept as pending, so a re-stamped feed does not stagger
+    /// it again. Best effort: an unwritten record only means a daily retry.
+    static func releaseLatestAttempt(
+        feedGeneratedAt: [Date],
+        priorPendingAnchor: Date?,
+        readRecord: () -> AttemptRecord? = { readAttempt() },
+        writeRecord: (AttemptRecord) throws -> Void = { try writeAttempt($0) }
+    ) {
+        guard var record = readRecord(), !record.attempts.isEmpty else { return }
+        record.attempts.removeLast()
+        let anchor = staggerAnchor(feedGeneratedAt: feedGeneratedAt, binaryFirstSeenAt: record.binaryFirstSeenAt)
+        record.pendingAnchor = min(anchor, priorPendingAnchor ?? anchor)
+        try? writeRecord(record)
+    }
+
     /// #2530 item 1.6: the stagger anchor, held at `pendingAnchor` when the
     /// provider was already waiting before it, plus the offset.
     static func staggerNotBefore(anchor: Date, pendingAnchor: Date?, offset: TimeInterval) -> Date {

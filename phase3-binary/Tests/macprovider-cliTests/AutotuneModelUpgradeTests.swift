@@ -602,28 +602,85 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         do {
             try await unattended.prefetchOnceIdle(
                 dependencies: deps,
-                waitForIdle: { events.append("busy"); return false }
+                waitForIdle: { events.append("busy"); return false },
+                refusalAfterWait: { XCTFail("a busy provider already refused"); return nil },
+                releaseAttempt: { events.append("release") }
             ) { events.append("download") }
             XCTFail("expected exit 75")
         } catch let exit as ExitCode {
             XCTAssertEqual(exit.rawValue, 75)
         }
-        XCTAssertEqual(events, ["busy"])
+        XCTAssertEqual(events, ["busy", "release"])
         XCTAssertEqual(messages, ["model_upgrade: the provider was not confirmed idle within 600 s; nothing was downloaded or stopped\n"])
 
         events = []
         try await unattended.prefetchOnceIdle(
             dependencies: deps,
-            waitForIdle: { events.append("idle"); return true }
+            waitForIdle: { events.append("idle"); return true },
+            refusalAfterWait: { events.append("recheck"); return nil },
+            releaseAttempt: { events.append("release") }
         ) { events.append("download") }
-        XCTAssertEqual(events, ["idle", "download"])
+        XCTAssertEqual(events, ["idle", "recheck", "download"])
+
+        // Unplugged, paused or replaced during the wait: no download.
+        events = []
+        messages = []
+        do {
+            try await unattended.prefetchOnceIdle(
+                dependencies: deps,
+                waitForIdle: { true },
+                refusalAfterWait: { "on_battery" },
+                releaseAttempt: { events.append("release") }
+            ) { events.append("download") }
+            XCTFail("expected exit 75")
+        } catch let exit as ExitCode {
+            XCTAssertEqual(exit.rawValue, 75)
+        }
+        XCTAssertEqual(events, ["release"])
+        XCTAssertEqual(messages, ["model_upgrade: unattended check refused reason=on_battery; nothing was downloaded or stopped\n"])
+    }
+
+    func testReleasedAttemptIsRetriedAtTheNextCheckEvenAfterARestamp() {
+        let window = TimeInterval(AutotuneModelUpgrade.staggerWindowSeconds)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let feed = now.addingTimeInterval(-window)
+        let earlier = AutotuneModelUpgrade.AttemptRecord.Attempt(inputsKey: "other", attemptedAt: feed)
+        var record: AutotuneModelUpgrade.AttemptRecord? = .init(
+            binaryVersion: "1.2.3", binaryFirstSeenAt: feed, attempts: [earlier]
+        )
+        func gate(at date: Date, feed: Date) -> AutotuneModelUpgrade.UnattendedGate {
+            AutotuneModelUpgrade.unattendedGate(
+                now: date,
+                feedGeneratedAt: [feed],
+                inputDigests: ["c"],
+                binaryVersion: "1.2.3",
+                providerKey: "provider-1",
+                readRecord: { record },
+                writeRecord: { record = $0 }
+            )
+        }
+        XCTAssertEqual(gate(at: now, feed: feed), .proceed)
+        let nextCheck = now.addingTimeInterval(TimeInterval(AutotuneModelUpgrade.unattendedCheckIntervalSeconds))
+        guard case .retryLater = gate(at: nextCheck, feed: feed) else { return XCTFail("a kept attempt waits a day") }
+
+        AutotuneModelUpgrade.releaseLatestAttempt(
+            feedGeneratedAt: [feed],
+            priorPendingAnchor: nil,
+            readRecord: { record },
+            writeRecord: { record = $0 }
+        )
+        XCTAssertEqual(record?.attempts, [earlier])
+        XCTAssertEqual(record?.pendingAnchor, feed)
+        XCTAssertEqual(gate(at: nextCheck, feed: nextCheck), .proceed)
     }
 
     func testAttendedRunDownloadsWithoutWaitingForIdle() async throws {
         let attended = try AutotuneCommand.parse(["--recommend", "--upgrade", "--apply"])
         let value = try await attended.prefetchOnceIdle(
             dependencies: .production,
-            waitForIdle: { XCTFail("an attended run waits only before the stop"); return false }
+            waitForIdle: { XCTFail("an attended run waits only before the stop"); return false },
+            refusalAfterWait: { XCTFail("no wait, no second check"); return nil },
+            releaseAttempt: { XCTFail("an attended run records no attempt") }
         ) { "receipt" }
         XCTAssertEqual(value, "receipt")
     }

@@ -3,6 +3,7 @@ import Foundation
 import MacProviderCore
 
 extension ModelRuntimeServing {
+    /// Default for runtimes that run in this process and need no request class.
     func relayBlindPrepare(_ request: ChatCompletionRequest, privacyClass: Bool) async throws -> RelayBlindPreparedRequest {
         _ = privacyClass
         return try await relayBlindPrepare(request)

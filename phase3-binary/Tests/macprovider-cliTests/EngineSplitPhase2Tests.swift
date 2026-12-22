@@ -286,6 +286,101 @@ final class EngineSplitPhase2Tests: XCTestCase {
         XCTAssertNil(privacyWire.conversationKey)
     }
 
+    /// The relay holds its runtime as `any ModelRuntimeServing`, so these calls
+    /// go through that type: the request class must reach the engine on both the
+    /// prepare call and the inference that uses the prepared handle.
+    func testRelayPrepareThroughProtocolCarriesRequestClassToEngine() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = RequestClassRecordingDelegate()
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack.snapshot,
+            client: client
+        )
+        defer {
+            Task { await remote.detach(keepWarm: true) }
+        }
+        let runtime: any ModelRuntimeServing = remote
+        let request = try ChatCompletionRequest.parse(
+            data: Data(#"{"model":"mlx-community/Test-Model","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        )
+
+        for privacyClass in [true, false] {
+            delegate.reset()
+            let prepared = try await runtime.relayBlindPrepare(request, privacyClass: privacyClass)
+            XCTAssertEqual(prepared.inputTokens, 17)
+            _ = try await runtime.stream(request, with: prepared.handle, shouldCancel: { false }, onChunk: { _ in })
+            XCTAssertEqual(delegate.preparedClasses, [privacyClass])
+            XCTAssertEqual(delegate.inferredClasses, [privacyClass])
+            XCTAssertEqual(delegate.inferredWireClasses, [privacyClass])
+        }
+    }
+
+    func testRelayPrepareThroughProtocolSurfacesEngineRefusal() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = RequestClassRecordingDelegate(refusePrivacyClass: true)
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack.snapshot,
+            client: client
+        )
+        defer {
+            Task { await remote.detach(keepWarm: true) }
+        }
+        let runtime: any ModelRuntimeServing = remote
+        let request = try ChatCompletionRequest.parse(
+            data: Data(#"{"model":"mlx-community/Test-Model","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        )
+        do {
+            _ = try await runtime.relayBlindPrepare(request, privacyClass: true)
+            XCTFail("expected the engine's refusal")
+        } catch let error as APIError {
+            XCTAssertEqual(error.code, "privacy_class_unavailable")
+        }
+        XCTAssertEqual(delegate.inferredClasses, [])
+        _ = try await runtime.relayBlindPrepare(request, privacyClass: false)
+    }
+
     func testProviderReleasePayloadTransactionActivatesAndRemovesOptionalMalibuEngine() throws {
         let tempRoot = try makeShortTempDir()
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -2417,6 +2512,92 @@ private final class MockSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchec
             completionTokens: 1,
             modelHashObserved: nil,
             settlementDisposition: "eligible_owner"
+        )
+    }
+
+    func handleControllerDetach(controllerEpoch: UInt64, keepWarm: Bool) async {}
+}
+
+/// Records the request class the engine receives on each path.
+private final class RequestClassRecordingDelegate: EngineIPCServerDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let refusePrivacyClass: Bool
+    private let base = MockSplitPhase2IPCDelegate()
+    private var prepared: [Bool] = []
+    private var inferred: [Bool] = []
+    private var inferredWire: [Bool] = []
+
+    init(refusePrivacyClass: Bool = false) {
+        self.refusePrivacyClass = refusePrivacyClass
+    }
+
+    var preparedClasses: [Bool] { lock.withLock { prepared } }
+    var inferredClasses: [Bool] { lock.withLock { inferred } }
+    var inferredWireClasses: [Bool] { lock.withLock { inferredWire } }
+
+    func reset() {
+        lock.withLock {
+            prepared = []
+            inferred = []
+            inferredWire = []
+        }
+    }
+
+    func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
+        await base.currentEngineSnapshot()
+    }
+
+    func handleControlRequest(_ request: EngineControlRequest) async -> EngineControlResponse {
+        guard request.action == "relay_blind_prepare",
+              let arguments = request.argumentsJSON,
+              let wire = try? JSONDecoder().decode(ChatCompletionRequestWire.self, from: arguments) else {
+            return await base.handleControlRequest(request)
+        }
+        lock.withLock { prepared.append(wire.isPrivacyClass) }
+        if refusePrivacyClass, wire.isPrivacyClass {
+            return EngineControlResponse(
+                requestID: request.requestID,
+                ok: false,
+                errorCode: "privacy_class_unavailable",
+                errorMessage: "refused"
+            )
+        }
+        let meta = RelayBlindPreparedMetadataWire(
+            inputTokens: 17,
+            modelID: "mlx-community/Test-Model",
+            modelHash: nil,
+            modelHashAlgorithm: nil,
+            weightsManifestSHA256: nil,
+            weightsManifestAlgorithm: nil,
+            templateSupportsThinkingToggle: false,
+            templateSupportsPreserveThinking: false,
+            specDecodeGeneration: 0
+        )
+        return EngineControlResponse(
+            requestID: request.requestID,
+            ok: true,
+            payloadJSON: try? EngineJSONCodec.encode(meta)
+        )
+    }
+
+    func runInferenceStream(
+        _ request: EngineInferRequest,
+        streamID: UInt64,
+        onAdmitted: @escaping @Sendable (EngineInferAdmitted) async -> Void,
+        onChunk: @escaping @Sendable (EngineInferChunk) async -> Void,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) async throws -> EngineInferComplete {
+        let wire = try JSONDecoder().decode(ChatCompletionRequestWire.self, from: request.rawRequestJSON)
+        lock.withLock {
+            inferred.append(request.isPrivacyClass)
+            inferredWire.append(wire.isPrivacyClass)
+        }
+        return try await base.runInferenceStream(
+            request,
+            streamID: streamID,
+            onAdmitted: onAdmitted,
+            onChunk: onChunk,
+            shouldCancel: shouldCancel
         )
     }
 

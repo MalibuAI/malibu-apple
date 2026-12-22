@@ -33,6 +33,11 @@ protocol ModelRuntimeServing: Actor {
     /// SPEC-041 uses this exact count to enforce the buyer-declared input bound
     /// before emitting validation evidence or starting inference.
     func relayBlindPrepare(_ request: ChatCompletionRequest) async throws -> RelayBlindPreparedRequest
+    /// The form the relay calls, with the request class. It must stay a
+    /// protocol requirement: the relay holds `any ModelRuntimeServing`, and a
+    /// method declared only in an extension would be chosen statically there,
+    /// so a runtime's own implementation would never run.
+    func relayBlindPrepare(_ request: ChatCompletionRequest, privacyClass: Bool) async throws -> RelayBlindPreparedRequest
     func acquireRequestHandle(_ request: ChatCompletionRequest) throws -> RequestHandle
     /// SPEC-001-R011 local requests (chat and token utilities) observe the
     /// actual swap state and are tracked as local rows; network buyers on

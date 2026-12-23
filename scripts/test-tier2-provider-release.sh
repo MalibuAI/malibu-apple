@@ -488,4 +488,95 @@ fi
 [ "$(wc -l <"$WORKDIR/stapler-exhausted.failures.calls" | tr -d ' ')" = 3 ] ||
   die "stapler network retries are not bounded by NOTARY_ATTEMPTS"
 
+# Installer key extraction (no MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM override):
+# install.sh names the BEGIN marker in code before the real key block and
+# embeds a second (acceptance) key after it. Only the PEM block inside
+# write_checksum_public_key() is the release signing key.
+EXTRACTOR="$REPO_ROOT/scripts/extract-installer-release-public-key.sh"
+der_digest() { openssl pkey -pubin -in "$1" -outform DER 2>/dev/null | shasum -a 256 | awk '{print $1}'; }
+
+bash "$EXTRACTOR" "$REPO_ROOT/phase3-binary/dist/install.sh" >"$WORKDIR/installer-key.pem" ||
+  die "the checked-in install.sh release key did not extract"
+[ "$(der_digest "$WORKDIR/installer-key.pem")" = "$(der_digest "$REPO_ROOT/security/release-signing-public.pem")" ] ||
+  die "the key extracted from install.sh is not security/release-signing-public.pem"
+
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$WORKDIR/other-private.pem" >/dev/null 2>&1
+openssl pkey -in "$WORKDIR/other-private.pem" -pubout -out "$WORKDIR/other-public.pem" >/dev/null 2>&1
+write_decoy_install_sh() { # PATH KEY_FILE
+  {
+    printf '%s\n' '#!/usr/bin/env bash' 'check_key() {'
+    printf '%s\n' '  if ! grep -q -- "-----BEGIN PUBLIC KEY-----" "$pubkey_file" \'
+    printf '%s\n' '      || grep -q "REPLACE_WITH_MACPROVIDER" "$pubkey_file"; then'
+    printf '%s\n' '    return 1' '  fi' '}' '' 'write_checksum_public_key() {'
+    printf '%s\n' "  cat <<'EOF'"
+    cat "$2"
+    printf '%s\n' 'EOF' '}' '' 'write_acceptance_public_key() {' "  cat <<'EOF'"
+    cat "$WORKDIR/other-public.pem"
+    printf '%s\n' 'EOF' '}'
+  } >"$1"
+}
+decoy_install="$WORKDIR/decoy-install.sh"
+write_decoy_install_sh "$decoy_install" "$WORKDIR/public.pem"
+bash "$EXTRACTOR" "$decoy_install" >"$WORKDIR/decoy-key.pem" ||
+  die "the release key did not extract past the decoy BEGIN line"
+[ "$(der_digest "$WORKDIR/decoy-key.pem")" = "$(der_digest "$WORKDIR/public.pem")" ] ||
+  die "the decoy install.sh yielded a key other than write_checksum_public_key()'s"
+
+# End to end: the verifier reads that key from the decoy install.sh.
+env -u MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM PATH="$WORKDIR:$PATH" \
+  CURL_BIN="$WORKDIR/curl" \
+  RELEASE_FIXTURE_DIR="$good_fixture" \
+  INSTALL_SH="$decoy_install" \
+  RELEASE_TAG=v1.2.6 \
+  "$VERIFIER" >"$WORKDIR/decoy-verify.out" 2>"$WORKDIR/decoy-verify.err" || {
+  cat "$WORKDIR/decoy-verify.err" >&2
+  die "the verifier failed with the key embedded in a decoy install.sh"
+}
+assert_contains "$WORKDIR/decoy-verify.err" "checksums.txt signature verified"
+# The acceptance key is never the release key: a release signed by it fails.
+write_decoy_install_sh "$WORKDIR/swapped-install.sh" "$WORKDIR/other-public.pem"
+if env -u MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM PATH="$WORKDIR:$PATH" \
+  CURL_BIN="$WORKDIR/curl" \
+  RELEASE_FIXTURE_DIR="$good_fixture" \
+  INSTALL_SH="$WORKDIR/swapped-install.sh" \
+  RELEASE_TAG=v1.2.6 \
+  "$VERIFIER" >"$WORKDIR/swapped-verify.out" 2>"$WORKDIR/swapped-verify.err"; then
+  die "a release verified against a key that did not sign it"
+fi
+assert_contains "$WORKDIR/swapped-verify.err" "checksums.txt signature verification failed"
+
+expect_extract_failure() { # NAME MESSAGE
+  if bash "$EXTRACTOR" "$WORKDIR/$1.sh" >"$WORKDIR/$1.out" 2>"$WORKDIR/$1.err"; then
+    die "$1 unexpectedly extracted a key"
+  fi
+  [ ! -s "$WORKDIR/$1.out" ] || die "$1 printed key material on failure"
+  assert_contains "$WORKDIR/$1.err" "$2"
+}
+printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'REPLACE_WITH_MACPROVIDER_RELEASE_KEY' '-----END PUBLIC KEY-----' >"$WORKDIR/placeholder.pem"
+write_decoy_install_sh "$WORKDIR/placeholder-install.sh" "$WORKDIR/placeholder.pem"
+expect_extract_failure placeholder-install "not a single PEM block"
+printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'AAAA' '-----END PUBLIC KEY-----' >"$WORKDIR/junk.pem"
+write_decoy_install_sh "$WORKDIR/junk-install.sh" "$WORKDIR/junk.pem"
+expect_extract_failure junk-install "does not parse as a public key"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$WORKDIR/p384-private.pem" >/dev/null 2>&1
+openssl pkey -in "$WORKDIR/p384-private.pem" -pubout -out "$WORKDIR/p384-public.pem" >/dev/null 2>&1
+write_decoy_install_sh "$WORKDIR/p384-install.sh" "$WORKDIR/p384-public.pem"
+expect_extract_failure p384-install "not a P-256 key"
+cat "$WORKDIR/public.pem" "$WORKDIR/other-public.pem" >"$WORKDIR/two-keys.pem"
+write_decoy_install_sh "$WORKDIR/two-keys-install.sh" "$WORKDIR/two-keys.pem"
+expect_extract_failure two-keys-install "not a single PEM block"
+sed '/^write_checksum_public_key() {$/,/^}$/d' "$decoy_install" >"$WORKDIR/no-function-install.sh"
+expect_extract_failure no-function-install "not a single PEM block"
+{ cat "$decoy_install"; printf '%s\n' 'write_checksum_public_key() {' '  :' '}'; } >"$WORKDIR/redefined-install.sh"
+expect_extract_failure redefined-install "not a single PEM block"
+if env -u MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM PATH="$WORKDIR:$PATH" \
+  CURL_BIN="$WORKDIR/curl" \
+  RELEASE_FIXTURE_DIR="$good_fixture" \
+  INSTALL_SH="$WORKDIR/placeholder-install.sh" \
+  RELEASE_TAG=v1.2.6 \
+  "$VERIFIER" >"$WORKDIR/placeholder-verify.out" 2>"$WORKDIR/placeholder-verify.err"; then
+  die "the verifier passed with a placeholder installer key"
+fi
+assert_contains "$WORKDIR/placeholder-verify.err" "release signing public key could not be read"
+
 log "ok"

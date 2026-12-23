@@ -175,6 +175,15 @@ scripts/ops/live-lock.sh acquire <label> --steal                 # only past the
   `v<ver>` is annotated, peels to the candidate SHA and its exact remote tag
   object passes `git verify-tag`; it refuses an unsigned, untrusted,
   lightweight or other-commit `v<ver>`.
+- `cli-release.sh` step `release_branch`, right after `release_tag`, pushes
+  `release/cli-v<ver>` at the verified tag's commit (`_release-branch`) and
+  keeps it until `verify_live_rollout` succeeds: GitHub refuses the workflows'
+  `github.token` a release on a commit whose workflow files no branch head
+  carries (HTTP 403). Promotion and rollout verification are refused without
+  it, and both workflows check it first. After a successful rollout
+  verification `next --run` (`_release-branch-cleanup`) deletes it, offered
+  after `mirror_latest` so it holds up no train step; it never moves or deletes a branch on
+  another commit.
 - `cli-release.sh` step `mirror_latest`, after `verify_live_rollout`, keeps the
   release mirror's advisory `releases/latest.json` on the recommended tag. It is
   done when the served `tag_name` equals `v<ver>`; `next --run` runs

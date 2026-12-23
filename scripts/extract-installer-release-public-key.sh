@@ -32,7 +32,8 @@ pem="$(awk '
   state == "function" && $0 == "-----BEGIN PUBLIC KEY-----" { state = "key"; blocks++; print; next }
   state == "key" && $0 == "-----END PUBLIC KEY-----" { state = "function"; ended++; print; next }
   state == "key" {
-    if ($0 !~ /^[A-Za-z0-9+\/=]+$/) bad = 1
+    if ($0 ~ /REPLACE_WITH_MACPROVIDER/) placeholder = 1
+    else if ($0 !~ /^[A-Za-z0-9+\/=]+$/) bad = 1
     print
     next
   }
@@ -41,13 +42,13 @@ pem="$(awk '
     if (functions != 1) { print "write_checksum_public_key() is defined " functions + 0 " times" > "/dev/stderr"; exit 2 }
     if (state != "after") { print "write_checksum_public_key() has no closing brace at column 1" > "/dev/stderr"; exit 2 }
     if (blocks != 1 || ended != 1) { print "write_checksum_public_key() must hold exactly one complete PEM block" > "/dev/stderr"; exit 2 }
+    if (placeholder) { exit 3 }
     if (bad) { print "PEM block holds a non-base64 line" > "/dev/stderr"; exit 2 }
   }
-' "$INSTALL_SH")" || die "release signing public key is not a single PEM block in write_checksum_public_key() of $INSTALL_SH"
-
-case "$pem" in
-  *REPLACE_WITH_MACPROVIDER*) die "release signing public key is not configured in $INSTALL_SH" ;;
-esac
+' "$INSTALL_SH")" || {
+  [ "$?" -ne 3 ] || die "release signing public key is not configured in $INSTALL_SH"
+  die "release signing public key is not a single PEM block in write_checksum_public_key() of $INSTALL_SH"
+}
 
 key_text="$(printf '%s\n' "$pem" | "$OPENSSL_BIN" pkey -pubin -noout -text 2>/dev/null)" ||
   die "release signing public key in $INSTALL_SH does not parse as a public key"

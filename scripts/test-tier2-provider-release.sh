@@ -554,7 +554,7 @@ expect_extract_failure() { # NAME MESSAGE
 }
 printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'REPLACE_WITH_MACPROVIDER_RELEASE_KEY' '-----END PUBLIC KEY-----' >"$WORKDIR/placeholder.pem"
 write_decoy_install_sh "$WORKDIR/placeholder-install.sh" "$WORKDIR/placeholder.pem"
-expect_extract_failure placeholder-install "not a single PEM block"
+expect_extract_failure placeholder-install "is not configured"
 printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'AAAA' '-----END PUBLIC KEY-----' >"$WORKDIR/junk.pem"
 write_decoy_install_sh "$WORKDIR/junk-install.sh" "$WORKDIR/junk.pem"
 expect_extract_failure junk-install "does not parse as a public key"

@@ -702,7 +702,7 @@ printf 'tampered\n' >> "$accepted/autotune-artifacts.json"
 expect_reject artifact-feed-differs-from-binding "${directory_verify[@]}"
 grep -q 'differs from its release.json binding' "$work/artifact-feed-differs-from-binding.out"
 
-# Both release-creating workflows check, before creating a release on the
+# All three release-creating workflows check, before creating a release on the
 # release commit, that a branch head is at it: GitHub refuses github.token
 # (HTTP 403) a release on a commit whose workflow files no branch head
 # carries. The check names the ops step that pushes release/cli-<tag>.
@@ -727,7 +727,11 @@ if rollout_check < 0 or rollout_check > rollout.index('gh release create "$trans
     raise SystemExit("rollout verification must check the release commit branch head before the discovery release")
 if rollout_check > rollout.index('gh release download "$TAG"'):
     raise SystemExit("rollout verification must check the branch head before the slow steps")
-for text in (promote, rollout):
+renew = (pathlib.Path(sys.argv[1]).parent / "renew-release-discovery-head.yml").read_text(encoding="utf-8")
+renew_check = renew.find(check + ' "$GITHUB_REPOSITORY" "$COMMIT" "$TAG"')
+if renew_check < 0 or renew_check > renew.index("- name: Sign a strictly greater renewal discovery head"):
+    raise SystemExit("discovery renewal must check the target commit branch head before signing")
+for text in (promote, rollout, renew):
     if "workflows: write" in text:
         raise SystemExit("release workflows must not request a broader token scope")
 PY

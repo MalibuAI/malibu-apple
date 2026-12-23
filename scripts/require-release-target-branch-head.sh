@@ -7,8 +7,10 @@
 # branch head carries: creating that tag would need the `workflow` scope. A
 # release candidate is cut from main and main moves on, so by promotion time
 # main's head can carry newer workflow files. scripts/ops/cli-release.sh keeps
-# release/cli-v<ver> at the release commit (step release_branch) for exactly
-# this; this check names that step instead of a late 403 after the slow steps.
+# release/cli-v<ver> at the release commit (step release_branch) from before
+# promotion until the next release's rollout verification, so promotion,
+# rollout verification and discovery renewal all find one; this check names
+# that step instead of a late 403 after the slow steps.
 #
 # usage: scripts/require-release-target-branch-head.sh REPOSITORY COMMIT TAG
 #   needs GH_TOKEN (contents: read is enough); read-only.

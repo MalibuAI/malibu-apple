@@ -1131,20 +1131,37 @@ if [ "$(cat "$tmp/svc/mirror-env")" = "token=stub-gh-token key=$tmp/mirror-key" 
 run_rc 0 "mirror latest.json matches" scripts/ops/cli-release.sh status
 if [ "$(state_of mirror_latest)" = "done" ]; then ok; else bad "mirror_latest not done once latest.json matches"; fi
 if [ "$(next_field id)" != "mirror_latest" ]; then ok; else bad "mirror_latest still next after it matches"; fi
-# 7a3 cleanup: once rollout verification succeeded after publication, the
-# release branch goes, and only while it is still at the tag's commit.
+# 7a3 after rollout verification: v<ver>'s branch stays (its commit is the
+# discovery target that renew-release-discovery-head.yml publishes on); only
+# the branches of older releases go, and only while v<ver>'s is in place.
+RB="release/cli-v$CAND"
+if [ "$(state_of release_branch)" = "done" ] && [ "$(next_field id)" != "release_branch" ]; then ok; else bad "kept release branch not done: $(state_of release_branch) next=$(next_field id)"; fi
+git -C "$W" push -q origin "$B~1:refs/heads/release/cli-v0.0.1" "$B~1:refs/heads/release/cli-v99.0.0"
+run_rc 0 "cli status with an older and a newer release branch" scripts/ops/cli-release.sh status
 expect_next release_branch:mutate
 case "$(next_field command)" in "scripts/ops/cli-release.sh _release-branch-cleanup $CAND") ok ;; *) bad "cleanup command: $(next_field command)" ;; esac
-git -C "$W" push -q -f origin "$B~1:refs/heads/release/cli-v$CAND"
-run_rc 3 "cleanup refuses a release branch on another commit" scripts/ops/cli-release.sh _release-branch-cleanup "$CAND"
-expect_err "refusing to delete it"
-if [ -n "$(git -C "$tmp/origin.git" for-each-ref "refs/heads/release/cli-v$CAND")" ]; then ok; else bad "a moved release branch was deleted"; fi
-git -C "$W" push -q -f origin "$B:refs/heads/release/cli-v$CAND"
-MACPROVIDER_OPS_OWNER=t run_rc 0 "release branch deleted after rollout verification" scripts/ops/cli-release.sh next --run
+git -C "$W" push -q -f origin "$B~1:refs/heads/$RB"
+run_rc 3 "cleanup refuses while v$CAND's branch is not at its commit" scripts/ops/cli-release.sh _release-branch-cleanup "$CAND"
+expect_err "is not at the v$CAND commit"
+if [ -n "$(git -C "$tmp/origin.git" for-each-ref refs/heads/release/cli-v0.0.1)" ]; then ok; else bad "an older branch was deleted without v$CAND's in place"; fi
+git -C "$W" push -q -f origin "$B:refs/heads/$RB"
+MACPROVIDER_OPS_OWNER=t run_rc 0 "older release branches deleted after rollout verification" scripts/ops/cli-release.sh next --run
 expect_lock_free
-if [ -z "$(git -C "$tmp/origin.git" for-each-ref "refs/heads/release/cli-v$CAND")" ]; then ok; else bad "release branch still on origin after cleanup"; fi
+if [ -z "$(git -C "$tmp/origin.git" for-each-ref refs/heads/release/cli-v0.0.1)" ]; then ok; else bad "older release branch still on origin after cleanup"; fi
+if [ "$(git -C "$tmp/origin.git" rev-parse -q --verify "refs/heads/$RB")" = "$B" ]; then ok; else bad "cleanup removed or moved v$CAND's own branch"; fi
+if [ -n "$(git -C "$tmp/origin.git" for-each-ref refs/heads/release/cli-v99.0.0)" ]; then ok; else bad "cleanup deleted a newer release's branch"; fi
+run_rc 0 "cleanup is idempotent" scripts/ops/cli-release.sh _release-branch-cleanup "$CAND"
+git -C "$W" push -q origin ":refs/heads/release/cli-v99.0.0"
 run_rc 0 "cli status after the release branch cleanup" scripts/ops/cli-release.sh status
 if [ "$(state_of release_branch)" = "done" ]; then ok; else bad "release branch cleanup not done"; fi
+# A missing branch after the train is offered again: discovery renewal needs it.
+git -C "$W" push -q origin ":refs/heads/$RB"
+run_rc 0 "cli status after the train without the release branch" scripts/ops/cli-release.sh status
+expect_next release_branch:mutate
+case "$(next_field command)" in "scripts/ops/cli-release.sh _release-branch $CAND $B") ok ;; *) bad "post-train release branch command: $(next_field command)" ;; esac
+MACPROVIDER_OPS_OWNER=t run_rc 0 "release branch restored for discovery renewal" scripts/ops/cli-release.sh next --run
+expect_lock_free
+if [ "$(git -C "$tmp/origin.git" rev-parse -q --verify "refs/heads/$RB")" = "$B" ]; then ok; else bad "$RB not restored at $B"; fi
 unset MALIBU_DOWNLOAD_SSH_KEY MALIBU_DOWNLOAD_VPS_HOST
 
 # ==== release-train-status ====================================================

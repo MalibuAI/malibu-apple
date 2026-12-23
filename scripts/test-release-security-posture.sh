@@ -833,6 +833,37 @@ def validate_sealed_openssl_installer(candidate):
             )
     if not candidate.startswith("#!/bin/bash\nset -euo pipefail\n"):
         raise SystemExit("sealed OpenSSL installer must start in strict mode")
+    if candidate.count("||") != 1 or "] ||\n" not in candidate:
+        raise SystemExit(
+            "sealed OpenSSL installer may only use || in the runner guard"
+        )
+    if re.search(r"(?m)^\s*!\s", candidate) or re.search(r"\bset\s+\+", candidate) or "shopt" in candidate:
+        raise SystemExit("sealed OpenSSL installer must not suspend errexit")
+    for single_assignment in (
+        r"(?m)^actual_bottle_sha256=",
+        r"(?m)^actual_embedded_formula_sha256=",
+        r"(?m)^embedded_formula=",
+        r"(?m)^source_root=",
+        r"(?m)^expected_source_root=",
+    ):
+        if len(re.findall(single_assignment, candidate)) != 1:
+            raise SystemExit(
+                f"sealed OpenSSL installer must assign once: {single_assignment}"
+            )
+    for heredoc_opener in (
+        'python3 - "$receipt" "$expected_openssl_version" <<\'PY\'\n',
+        'python3 - "$sealed_root" <<\'PY\'\n',
+    ):
+        if candidate.count(heredoc_opener) != 1 or (
+            "\n" + heredoc_opener
+        ) not in candidate:
+            raise SystemExit(
+                f"sealed OpenSSL installer must run its python checks: {heredoc_opener!r}"
+            )
+    if candidate.count("raise SystemExit(") != 5 or "print(" in candidate:
+        raise SystemExit("sealed OpenSSL installer python checks must stay fatal")
+    if candidate.count('"$source_root/lib/ossl-modules/legacy.dylib" \\\n') != 2:
+        raise SystemExit("sealed OpenSSL installer must check and seal legacy.dylib")
     if candidate.count("brew install") != 1 or candidate.count("bottle_path=") != 1:
         raise SystemExit(
             "sealed OpenSSL installer must pour only the verified local bottle"
@@ -1027,6 +1058,55 @@ for description, mutation in (
             'python3 - "$receipt" "$expected_openssl_version" <<\'PY\'',
             'python3 - "$receipt" "$expected_openssl_version" <<\'PY\' || :',
             1,
+        ),
+    ),
+    (
+        "receipt failure softened with echo",
+        sealed_openssl_installer.replace(
+            'python3 - "$receipt" "$expected_openssl_version" <<\'PY\'',
+            'python3 - "$receipt" "$expected_openssl_version" <<\'PY\' || echo warn >&2',
+            1,
+        ),
+    ),
+    (
+        "negated version check",
+        sealed_openssl_installer.replace(
+            '"$source_root/bin/openssl" version |',
+            '! "$source_root/bin/openssl" version |',
+            1,
+        ),
+    ),
+    (
+        "errexit disabled via shopt",
+        sealed_openssl_installer.replace(
+            "set -euo pipefail\n", "set -euo pipefail\nshopt -uo errexit\n", 1
+        ),
+    ),
+    (
+        "digest overwritten after computation",
+        sealed_openssl_installer.replace(
+            'if [ "$actual_bottle_sha256" != "$expected_bottle_sha256" ]; then',
+            'actual_bottle_sha256="$expected_bottle_sha256"\n'
+            'if [ "$actual_bottle_sha256" != "$expected_bottle_sha256" ]; then',
+            1,
+        ),
+    ),
+    (
+        "receipt heredoc neutralised",
+        sealed_openssl_installer.replace(
+            'python3 - "$receipt" "$expected_openssl_version" <<\'PY\'',
+            ": <<'PY'",
+            1,
+        ),
+    ),
+    (
+        "python check downgraded to print",
+        sealed_openssl_installer.replace("raise SystemExit(", "print(", 1),
+    ),
+    (
+        "legacy module dropped from file checks",
+        sealed_openssl_installer.replace(
+            '  "$source_root/lib/ossl-modules/legacy.dylib" \\\n', "", 1
         ),
     ),
     (

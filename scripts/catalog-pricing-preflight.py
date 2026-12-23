@@ -12,7 +12,10 @@ Pearl serves when the PR lands on a caught-up main):
   1. pricing-unacked-move: every served name (catalog key or model_id of either
      release) that resolves to a different rate row needs an entry in the head
      acknowledged-pricing-moves.json (catalog-release.py pricing_model_moves,
-     the content gate's rule).
+     the content gate's rule). This repo has no coordinator.yaml, so it cannot
+     see billing.routed_rate_card: a removed row that prices no provider model
+     of either release is left to the same check in malibu-core, which judges
+     it with that routed card before the release can be copied here.
   2. MoneyTable-A parity: the head dist/coordinator.yaml rewards.rate_card
      equals the head signed rate-card.json row for row (check_rate_card_parity,
      the rule the coordinator dry-load enforces as runtime rate-card parity).
@@ -93,7 +96,11 @@ def check(cr, base_dir: pathlib.Path, head_dir: pathlib.Path) -> list[str]:
         names |= cr.release_model_names(directory)
     acks = cr.load_pricing_move_acks(
         (head_dir / "acknowledged-pricing-moves.json").read_bytes(), "acknowledged-pricing-moves.json")
-    moves = cr.pricing_model_moves(base_rows, head_rows, names | set(base_rows) | set(head_rows), acks)
+    coordinator_yaml = head_dir / "coordinator.yaml"
+    row_names = set(base_rows) | set(head_rows)
+    if not coordinator_yaml.is_file():
+        row_names -= set(base_rows) - set(head_rows)
+    moves = cr.pricing_model_moves(base_rows, head_rows, names | row_names, acks)
     reasons = []
     for move in moves["models"]:
         if move["model"] in moves["unacknowledged_moves"]:
@@ -102,7 +109,6 @@ def check(cr, base_dir: pathlib.Path, head_dir: pathlib.Path) -> list[str]:
                 f"{move['new_row']!r}; add {{\"model\": {json.dumps(move['model'])}, \"from_row\": "
                 f"{json.dumps(move['old_row'])}, \"to_row\": {json.dumps(move['new_row'])}}} to "
                 f"{FILES['acknowledged-pricing-moves.json']}")
-    coordinator_yaml = head_dir / "coordinator.yaml"
     if coordinator_yaml.is_file():
         try:
             cr.check_rate_card_parity(head_card, coordinator_yaml.read_text())

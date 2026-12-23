@@ -94,8 +94,8 @@
 #                           next --run (_release-branch) pushes it only when the signed v<ver>
 #                           verifies on that commit; never moves a branch on another commit.
 #                           After 9 succeeds, next --run (_release-branch-cleanup) deletes the
-#                           branches of older releases (never v<ver>'s), offered after 9a so it
-#                           holds up no train step
+#                           branches of older releases (never v<ver>'s), offered after 9a (before the
+#                           next-cut staging)
 #   7b promotion            promote-acceptance-candidate.yml (+ env approval); only this step
 #                           sets physical_acceptance_confirmed=true, after 4, 6, 6a, 7a, 7a2, 7a3
 #   7c install_sh_republish  get-channel install.sh == released dist/install.sh; offered
@@ -994,7 +994,7 @@ MACPROVIDER_OPS_OWNER=<session-label> $OPS_DIR/canary-swap.sh swap --version $V
   if [ "$published" = true ]; then
     # The published tag's commit; _release-branch itself pushes only when the
     # signed tag verifies on it.
-    rb_sha="$(git -C "$REPO_ROOT" ls-remote origin "refs/tags/v$V^{}" 2>/dev/null | awk '{print $1}')"
+    rb_sha="$(git -C "$REPO_ROOT" ls-remote origin "refs/tags/v$V^{}" 2>/dev/null | awk '{print $1}')" || rb_sha=""
     is_sha40 "$rb_sha" || rb_sha=""
   elif [ "$tag_state" = on_candidate ]; then
     rb_sha="$ok_sha"
@@ -1004,7 +1004,7 @@ MACPROVIDER_OPS_OWNER=<session-label> $OPS_DIR/canary-swap.sh swap --version $V
     # v$V's commit is now the discovery target, which
     # renew-release-discovery-head.yml also publishes on: keep its branch and
     # delete only the branches of the releases before it.
-    rb_stale="$(stale_release_branches "$V")"
+    rb_stale="$(stale_release_branches "$V")" || rb_stale=""
     case "$rb_state" in
       on_candidate)
         if [ -n "$rb_stale" ]; then

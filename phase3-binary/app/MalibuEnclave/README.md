@@ -1,0 +1,73 @@
+# MalibuEnclave
+
+A Swift library for iOS 17 and macOS 14 that sends chat completions only
+Malibu's enclave can decrypt. The device verifies the enclave itself and encrypts
+to exactly the key the hardware vouches for. It has no third-party
+dependencies and does not use the Mac inference stack.
+
+```swift
+let client = try PrivateChatClient(model: model, apiKey: apiKey)
+
+switch await client.verify() {            // sends no prompt and no API key
+case .verified(let enclave): show(enclave)
+case .failed(let failure): show(failure.check)
+}
+
+let reply = try await client.send(requestJSON)
+if case .attested = reply.modelHost { showPrivateLabel() }
+for try await chunk in reply.body { append(chunk) }
+```
+
+`send` runs the same checks before the first request, every five minutes, and
+whenever the enclave's key changes. If one fails it throws
+`PrivateChatError.enclaveNotVerified` and encrypts and sends nothing to that key.
+No option skips a check or falls back to plaintext.
+
+## What is checked
+
+`EnclaveCheck` lists every check in order: the served key, the Intel TDX quote
+and its certificates up to the pinned Intel root, Intel's Quoting Enclave, the
+debug and migration policy, the binding of the key to the hardware report, and
+the firmware, operating system and app identity from the replayed boot log.
+The rules are those of the other Malibu verifiers (malibu-core `sdk/js` and
+`verify/`), except that app identity is always required here.
+
+`reply.modelHost` is `.attested` only when the `X-Malibu-TEE` header says so
+*and* the enclave names its evidence in the first event of the encrypted stream.
+The header alone proves nothing, because anyone on the way could write it. A
+reply that does not stream is never `.attested`, so an app that shows the label
+must stream.
+
+## What is not checked
+
+- The platform's Intel TCB level and certificate revocation, which need live
+  Intel collateral.
+- One exact release. The checks prove Malibu's app under Malibu's key provider;
+  `composeHash` names the release that is running.
+- Freshness. A recorded attestation of an enclave that has since stopped still
+  verifies. Prompts stay private because only that enclave held the private key.
+- The evidence behind `.attested`. The device relies on the verified enclave for
+  it, and so on every running release that Malibu's key provider authorized. It
+  learns the answer with the reply, after the prompt was sent.
+
+Malibu's gateway sees the account, model, whether the reply streams, the token
+limit, message sizes and timing. HTTP status codes are not authenticated.
+
+## Changing it
+
+`Sources/MalibuEHBP` holds symlinks to `phase3-binary/Sources/MacProviderCore/EHBP`,
+so the Mac apps and this library share one encryption implementation. It does
+not verify anything and is therefore not a product of this package.
+
+`EnclaveReference.malibuProduction` pins the published operating system images.
+Before the service moves to a new image, ship an update that lists both.
+
+```bash
+swift test --package-path phase3-binary/app/MalibuEnclave
+cd phase3-binary/app/MalibuEnclave && xcodebuild test -scheme MalibuEnclave \
+  -destination 'platform=iOS Simulator,name=iPhone 17'
+```
+
+Set `MALIBU_LIVE_MODEL=<model>` to also check the enclave that is live now,
+without sending a prompt. `Tests/MalibuEnclaveTests/Vectors/README.md` describes
+the shared vectors.

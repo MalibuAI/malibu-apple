@@ -722,9 +722,41 @@ REVIEWED_BOTTLE_URL_LINE = (
     'readonly reviewed_bottle_url="https://ghcr.io/v2/homebrew/core/openssl/3/blobs/sha256:$expected_bottle_sha256"'
 )
 REVIEWED_BOTTLE_FETCH = (
-    "/usr/bin/curl --fail --silent --show-error --location --proto '=https' "
-    "--proto-redir '=https' --tlsv1.2 --retry 3 --max-time 600 "
-    "-H 'Authorization: Bearer QQ==' -o \"$bottle_path\" \"$reviewed_bottle_url\""
+    "/usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \\\n"
+    "  --proto-redir '=https' --tlsv1.2 --retry 3 --retry-connrefused --max-time 600 \\\n"
+    "  -H 'Authorization: Bearer QQ==' -o \"$bottle_path\" \"$reviewed_bottle_url\""
+)
+BOTTLE_DIGEST_LINE = (
+    'actual_bottle_sha256="$(/usr/bin/shasum -a 256 "$bottle_path" | /usr/bin/awk \'{print $1}\')"'
+)
+EMBEDDED_FORMULA_DIGEST_LINE = (
+    'actual_embedded_formula_sha256="$(/usr/bin/shasum -a 256 "$embedded_formula" | /usr/bin/awk \'{print $1}\')"'
+)
+FAIL_CLOSED_CHECKS = (
+    (
+        'if [ "$actual_bottle_sha256" != "$expected_bottle_sha256" ]; then\n'
+        '  echo "reviewed OpenSSL bottle digest drifted" >&2\n'
+        "  exit 2\n"
+        "fi\n"
+    ),
+    (
+        'if [ "$actual_embedded_formula_sha256" != "$expected_embedded_formula_sha256" ]; then\n'
+        '  echo "reviewed OpenSSL embedded formula digest drifted" >&2\n'
+        "  exit 2\n"
+        "fi\n"
+    ),
+    (
+        'if [ -e "/usr/local/Cellar/openssl@3/$expected_openssl_version" ]; then\n'
+        '  echo "reviewed OpenSSL keg survived removal" >&2\n'
+        "  exit 2\n"
+        "fi\n"
+    ),
+    (
+        'if [ "$source_root" != "$expected_source_root" ]; then\n'
+        '  echo "reviewed OpenSSL cellar path drifted: $source_root" >&2\n'
+        "  exit 2\n"
+        "fi\n"
+    ),
 )
 
 
@@ -738,8 +770,12 @@ def validate_sealed_openssl_installer(candidate):
         REVIEWED_BOTTLE_URL_LINE,
         'readonly expected_embedded_formula_sha256="204067e3af016bba4246c64454f8a1a8d56916dd2f6d021b7bf5dcd13166374b"',
         REVIEWED_BOTTLE_FETCH,
-        'if [ "$actual_bottle_sha256" != "$expected_bottle_sha256" ]; then',
-        'if [ "$actual_embedded_formula_sha256" != "$expected_embedded_formula_sha256" ]; then',
+        BOTTLE_DIGEST_LINE,
+        EMBEDDED_FORMULA_DIGEST_LINE,
+        *FAIL_CLOSED_CHECKS,
+        'receipt.get("built_as_bottle") is not True',
+        'grep -F "OpenSSL $expected_openssl_version " >/dev/null',
+        'test ! -L "$reviewed_file"',
         'brew uninstall --force --ignore-dependencies openssl@3',
         'brew install --ignore-dependencies --force-bottle "$bottle_path"',
         'expected_source_root="/usr/local/Cellar/openssl@3/$expected_openssl_version"',
@@ -779,11 +815,28 @@ def validate_sealed_openssl_installer(candidate):
         "brew reinstall",
         "--insecure",
         "-k ",
+        "|| :",
+        "|| exit 0",
+        "set +e",
+        "set +o",
+        "brew upgrade",
+        "brew update",
+        "brew link",
+        "urllib",
+        "nscurl",
+        "python3 -c",
+        "ruby -e",
     ):
         if forbidden in candidate:
             raise SystemExit(
                 f"sealed OpenSSL installer contains unsafe drift: {forbidden}"
             )
+    if not candidate.startswith("#!/bin/bash\nset -euo pipefail\n"):
+        raise SystemExit("sealed OpenSSL installer must start in strict mode")
+    if candidate.count("brew install") != 1 or candidate.count("bottle_path=") != 1:
+        raise SystemExit(
+            "sealed OpenSSL installer must pour only the verified local bottle"
+        )
     # The only network fetch allowed is the one pinned-digest bottle download.
     if candidate.count("curl") != 1 or candidate.count(REVIEWED_BOTTLE_FETCH) != 1:
         raise SystemExit(
@@ -854,7 +907,7 @@ for description, mutation in (
     ),
     (
         "fail-closed download removal",
-        sealed_openssl_installer.replace("/usr/bin/curl --fail ", "/usr/bin/curl ", 1),
+        sealed_openssl_installer.replace("/usr/bin/curl -q --fail ", "/usr/bin/curl -q ", 1),
     ),
     (
         "second network fetch",
@@ -893,6 +946,86 @@ for description, mutation in (
         sealed_openssl_installer.replace(
             "brew uninstall --force --ignore-dependencies openssl@3",
             "true",
+            1,
+        ),
+    ),
+    (
+        "strict mode removal",
+        sealed_openssl_installer.replace("set -euo pipefail\n", "", 1),
+    ),
+    (
+        "keg survival check removal",
+        sealed_openssl_installer.replace(
+            'if [ -e "/usr/local/Cellar/openssl@3/$expected_openssl_version" ]; then',
+            "if false; then",
+            1,
+        ),
+    ),
+    (
+        "cellar path comparison removal",
+        sealed_openssl_installer.replace(
+            'if [ "$source_root" != "$expected_source_root" ]; then',
+            "if false; then",
+            1,
+        ),
+    ),
+    (
+        "bottle digest computation bypass",
+        sealed_openssl_installer.replace(
+            BOTTLE_DIGEST_LINE,
+            'actual_bottle_sha256="$expected_bottle_sha256"',
+            1,
+        ),
+    ),
+    (
+        "bottle digest failure exit softened",
+        sealed_openssl_installer.replace(
+            '  echo "reviewed OpenSSL bottle digest drifted" >&2\n  exit 2\n',
+            '  echo "reviewed OpenSSL bottle digest drifted" >&2\n  : exit 2\n',
+            1,
+        ),
+    ),
+    (
+        "by-name second install",
+        sealed_openssl_installer.replace(
+            'source_root="$(cd',
+            'brew install --force-bottle openssl@3 >&2\nsource_root="$(cd',
+            1,
+        ),
+    ),
+    (
+        "bottle path reassignment before pour",
+        sealed_openssl_installer.replace(
+            "# Remove any preinstalled keg",
+            'bottle_path="$(brew --cache openssl@3)"\n# Remove any preinstalled keg',
+            1,
+        ),
+    ),
+    (
+        "built-as-bottle receipt check removal",
+        sealed_openssl_installer.replace(
+            'receipt.get("built_as_bottle") is not True',
+            "False",
+            1,
+        ),
+    ),
+    (
+        "version output check removal",
+        sealed_openssl_installer.replace(
+            'grep -F "OpenSSL $expected_openssl_version " >/dev/null',
+            "cat >/dev/null",
+            1,
+        ),
+    ),
+    (
+        "curlrc isolation removal",
+        sealed_openssl_installer.replace("/usr/bin/curl -q ", "/usr/bin/curl ", 1),
+    ),
+    (
+        "receipt check failure swallowed",
+        sealed_openssl_installer.replace(
+            'python3 - "$receipt" "$expected_openssl_version" <<\'PY\'',
+            'python3 - "$receipt" "$expected_openssl_version" <<\'PY\' || :',
             1,
         ),
     ),

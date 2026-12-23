@@ -7,13 +7,14 @@ readonly expected_openssl_version="3.6.3"
 readonly expected_bottle_rebuild="1"
 readonly expected_bottle_tag="sequoia"
 readonly expected_bottle_sha256="5477285c4ebec45713873ae4002affece39e427c5f1b655c6a3df49c6b90f924"
-# Homebrew no longer publishes x86_64 macOS bottles for openssl@3 (its formula
-# moved to 3.5.10 with arm64/Linux bottles only), so the runner's formula API
-# can no longer name this bottle. Fetch the same reviewed 3.6.3 sequoia bottle
+# Homebrew no longer publishes x86_64 macOS bottles for openssl@3 (as of the
+# macos-15-intel image 20261215.0925 its formula is 3.5.10 with arm64/Linux
+# bottles only), so the runner's formula API can no longer name this bottle. Fetch the same reviewed 3.6.3 sequoia bottle
 # by its content digest from Homebrew's own GHCR namespace and pour that file.
 readonly reviewed_bottle_url="https://ghcr.io/v2/homebrew/core/openssl/3/blobs/sha256:$expected_bottle_sha256"
 # Digest of the formula text embedded in that bottle (.brew/openssl@3.rb),
-# which is what brew evaluates when it pours a local bottle file.
+# which brew loads when it pours a local bottle file. The bottle digest already
+# pins it; this is a second, explicit check.
 readonly expected_embedded_formula_sha256="204067e3af016bba4246c64454f8a1a8d56916dd2f6d021b7bf5dcd13166374b"
 
 if [ "$#" -ne 1 ]; then
@@ -39,10 +40,12 @@ work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/reviewed-openssl.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 bottle_name="openssl@3--$expected_openssl_version.$expected_bottle_tag.bottle.$expected_bottle_rebuild.tar.gz"
 bottle_path="$work/$bottle_name"
-/usr/bin/curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --max-time 600 -H 'Authorization: Bearer QQ==' -o "$bottle_path" "$reviewed_bottle_url"
+/usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
+  --proto-redir '=https' --tlsv1.2 --retry 3 --retry-connrefused --max-time 600 \
+  -H 'Authorization: Bearer QQ==' -o "$bottle_path" "$reviewed_bottle_url"
 test -f "$bottle_path"
 test ! -L "$bottle_path"
-actual_bottle_sha256="$(shasum -a 256 "$bottle_path" | awk '{print $1}')"
+actual_bottle_sha256="$(/usr/bin/shasum -a 256 "$bottle_path" | /usr/bin/awk '{print $1}')"
 if [ "$actual_bottle_sha256" != "$expected_bottle_sha256" ]; then
   echo "reviewed OpenSSL bottle digest drifted" >&2
   exit 2
@@ -51,19 +54,20 @@ fi
 embedded_formula_member="openssl@3/$expected_openssl_version/.brew/openssl@3.rb"
 embedded_formula_root="$work/embedded-formula"
 mkdir "$embedded_formula_root"
-tar -xzf "$bottle_path" -C "$embedded_formula_root" "$embedded_formula_member"
+/usr/bin/tar -xzf "$bottle_path" -C "$embedded_formula_root" "$embedded_formula_member"
 embedded_formula="$embedded_formula_root/$embedded_formula_member"
 test -f "$embedded_formula"
 test ! -L "$embedded_formula"
-actual_embedded_formula_sha256="$(shasum -a 256 "$embedded_formula" | awk '{print $1}')"
+actual_embedded_formula_sha256="$(/usr/bin/shasum -a 256 "$embedded_formula" | /usr/bin/awk '{print $1}')"
 if [ "$actual_embedded_formula_sha256" != "$expected_embedded_formula_sha256" ]; then
   echo "reviewed OpenSSL embedded formula digest drifted" >&2
   exit 2
 fi
 
 # Remove any preinstalled keg so the reviewed bottle file is what gets poured.
-# --ignore-dependencies keeps brew from upgrading or downloading anything else:
-# the bottle's only runtime dependency (ca-certificates) ships in the image.
+# --ignore-dependencies keeps brew from upgrading or downloading dependencies.
+# The bottle's only runtime dependency, ca-certificates, is not used by the
+# sealed closure; if its post-install link fails, brew exits non-zero.
 if HOMEBREW_NO_AUTO_UPDATE=1 brew list --versions openssl@3 >/dev/null 2>&1; then
   HOMEBREW_NO_AUTO_UPDATE=1 brew uninstall --force --ignore-dependencies openssl@3 >&2
 fi

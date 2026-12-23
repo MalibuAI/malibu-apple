@@ -583,6 +583,23 @@ final class PrivateChatClientTests: XCTestCase {
         XCTAssertEqual(malibu.requests.count, before)
     }
 
+    /// `invalidate()` during a check in flight leaves no usable key.
+    func testInvalidateDuringAVerificationInFlight() async throws {
+        malibu.reply = [Data("data: x\n\n".utf8)]
+        let client = try malibu.client()
+        malibu.override = { request in
+            guard request.url!.path == "/v1/ehbp/attestation" else { return nil }
+            let done = DispatchSemaphore(value: 0)
+            Task { await client.invalidate(); done.signal() }
+            XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+            return nil
+        }
+        _ = await sendError(client)
+        malibu.override = nil
+        guard case .invalidRequest? = await sendError(client) else { return XCTFail() }
+        XCTAssertTrue(malibu.chats.isEmpty)
+    }
+
     func testReleaseListsRejectWhatIsNotAHash() throws {
         for bad in ["", "11", String(repeating: "1", count: 63), String(repeating: "g", count: 64), String(repeating: "1", count: 65), " " + String(repeating: "1", count: 63)] {
             XCTAssertThrowsError(try AllowedReleases([bad]), bad)

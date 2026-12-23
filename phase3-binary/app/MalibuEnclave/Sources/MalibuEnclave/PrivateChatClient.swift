@@ -274,6 +274,8 @@ public actor PrivateChatClient {
     // MARK: - Request
 
     private func send(_ request: ChatRequest, to key: VerifiedKey) async throws -> PrivateReply {
+        // A key obtained before `invalidate()` must not be used after it.
+        guard !isInvalidated else { throw PrivateChatError.invalidRequest("this client was invalidated") }
         let client = EHBPClient(baseURL: origin.absoluteString, identity: key.identity, session: chatSession)
         var headers = [
             "Authorization": "Bearer " + apiKey,

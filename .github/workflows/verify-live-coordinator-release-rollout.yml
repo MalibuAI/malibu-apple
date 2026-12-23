@@ -119,6 +119,9 @@ jobs:
           print(target_commit)
           PY
           )"
+          # The discovery transport release below targets this commit; GitHub
+          # refuses github.token (HTTP 403) unless a branch head is at it.
+          bash scripts/require-release-target-branch-head.sh "$GITHUB_REPOSITORY" "$target_commit" "$TAG"
           gh release download "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern pearl-release.json \

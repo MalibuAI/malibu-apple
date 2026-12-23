@@ -230,6 +230,18 @@ jobs:
           printf 'validity_hours=%s\n' "$VALIDITY_HOURS_INPUT" >> "$GITHUB_OUTPUT"
           printf 'work=%s\n' "$work" >> "$GITHUB_OUTPUT"
 
+      - name: Require a branch head at the renewal target commit
+        # The transport release below targets the current release's commit;
+        # GitHub refuses a token without the workflow scope (HTTP 403) unless
+        # a branch head is at it. Fail before signing. scripts/ops/cli-release.sh keeps
+        # release/cli-<tag> there while that release is the discovery target.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.target.outputs.tag }}
+          COMMIT: ${{ steps.target.outputs.commit }}
+        run: bash scripts/require-release-target-branch-head.sh "$GITHUB_REPOSITORY" "$COMMIT" "$TAG"
+
       - name: Sign a strictly greater renewal discovery head
         id: sign
         shell: bash

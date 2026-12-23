@@ -11,7 +11,8 @@ readonly expected_bottle_sha256="f8b0b5b2eda9321265b7483ce7ea167012c32afed73a127
 # It is the Apple Silicon sibling of the 3.6.3 sequoia bottle the Intel signer
 # used (same Homebrew bottle index, same embedded formula), so the formula API
 # on the runner image never decides what gets poured. Fetch it from Homebrew's
-# own GHCR namespace first.
+# own GHCR namespace first. Re-pin procedure and provenance:
+# docs/releases/sealed-openssl-bottle.md.
 readonly reviewed_bottle_url="https://ghcr.io/v2/homebrew/core/openssl/3/blobs/sha256:$expected_bottle_sha256"
 # Only if that download fails (for example the blob is removed), fetch the same
 # bytes from a prerelease of this repository that mirrors them. The digest

@@ -178,6 +178,7 @@ CI_GO_SEAL_STEP = PEARL_GO_SEAL_STEP.replace(
 SEALED_GO_EXECUTABLE = "/private/var/macprovider-go-verifier/bin/go"
 PEARL_SEALED_GO_REQUIREMENT = (
     "          CATALOG_RELEASE_REQUIRE_SEALED_GO_VERIFIER=1 \\\n"
+    "            MACPROVIDER_PACKAGE_BUILD_ARCH=arm64 \\\n"
     '            MACPROVIDER_PROVIDER_ADMISSION_POLICY="$PROVIDER_ADMISSION_POLICY_INPUT" \\\n'
     '            ./package.sh "${{ steps.release_source.outputs.tag }}"'
 )
@@ -433,7 +434,7 @@ for requirement in (
 ):
     if package_script.count(requirement) != 1:
         raise SystemExit(
-            f"provider package build must contain the exact Intel-to-arm64 cross-build guard: {requirement}"
+            f"provider package build must contain the exact arm64 architecture guard: {requirement}"
         )
 # The one architecture override: arm64-only, opted into by the caller and
 # refused unless the package host itself is arm64 (Swift macro host tools).
@@ -1250,6 +1251,15 @@ for sealing_workflow in (
     )
     if "-intel" in sealing_text:
         raise SystemExit(f"{sealing_workflow} must not use an Intel macOS runner")
+    # Every job names one of the two reviewed Apple Silicon images, read from
+    # the real runs-on value (not a substring a comment could supply).
+    runner_values = re.findall(r"(?m)^    runs-on:[ \t]*(.*?)[ \t]*$", sealing_text)
+    if not runner_values or set(runner_values) - {"macos-15", "macos-26"}:
+        raise SystemExit(
+            f"{sealing_workflow} jobs must run on the reviewed Apple Silicon images: {sorted(set(runner_values))}"
+        )
+    if len(runner_values) != len(re.findall(r"runs-on:", sealing_text)):
+        raise SystemExit(f"{sealing_workflow} has a runs-on outside a job's top level")
 
 
 def validate_sealed_catalog_reverify(job):

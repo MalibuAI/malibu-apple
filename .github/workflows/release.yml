@@ -41,11 +41,11 @@ concurrency:
 jobs:
   openssl_preflight:
     name: Preflight protected OpenSSL seal before tag creation
-    # The sealed OpenSSL bottle is reviewed only for the macos-15-intel image
+    # The sealed OpenSSL bottle is reviewed only for the arm64 macos-15 image
     # (scripts/install-sealed-release-openssl.sh), but the Swift 6.3 build
     # needs a macos-26 image. Prove the protected signer image can still seal
     # the reviewed bottle before any build or tag work starts.
-    runs-on: macos-15-intel
+    runs-on: macos-15
     permissions:
       contents: read
     steps:
@@ -68,14 +68,15 @@ jobs:
   build:
     name: Build unsigned release inputs from reviewed main
     needs: openssl_preflight
-    # The official Intel macos-26 image contract carries Xcode 26.6 (17F113)
-    # at /Applications/Xcode_26.6.app with Swift 6.3.3 and macOS SDK 26.5:
-    # https://github.com/actions/runner-images/blob/main/images/macos/macos-26-Readme.md
+    # GitHub's macos-26 label is the Apple Silicon image. Its image contract
+    # carries Xcode 26.6 (17F113) at /Applications/Xcode_26.6.app with Swift
+    # 6.3.3 and macOS SDK 26.5:
+    # https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md
     # Swift 6.3 is required by mlx-swift 0.32.3 (swift-tools-version 6.3).
     # package.sh's catalog verification here uses the image's Homebrew OpenSSL
     # 3 as an early signal only; sign_publish re-runs it on the root-sealed
     # OpenSSL and Go verifiers before anything is signed.
-    runs-on: macos-26-intel
+    runs-on: macos-26
     permissions:
       contents: read
     outputs:
@@ -343,7 +344,7 @@ jobs:
     name: Verify unsigned provider runtime on arm64
     needs: build
     # GitHub's macos-15 label is the Apple Silicon image. The protected signer
-    # remains on macos-15-intel for the reviewed OpenSSL bottle.
+    # uses the same image for the reviewed arm64 OpenSSL bottle.
     runs-on: macos-15
     permissions:
       contents: read
@@ -436,7 +437,7 @@ jobs:
   sign_publish:
     name: Sign and publish reviewed release
     needs: [build, verify_provider_runtime]
-    runs-on: macos-15-intel
+    runs-on: macos-15
     environment: production-release
     permissions:
       actions: read
@@ -511,7 +512,7 @@ jobs:
       - name: Select and verify reviewed signer toolchain
         shell: bash
         # The signer only signs, notarizes, and staples; the sealed OpenSSL
-        # bottle keeps it on macos-15-intel, which has no Swift 6.3 Xcode. The
+        # bottle keeps it on arm64 macos-15, which has no Swift 6.3 Xcode. The
         # captured build record was already bound to the reviewed Swift 6.3
         # build toolchain by build-release-provenance.py when restoring inputs.
         run: |

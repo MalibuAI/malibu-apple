@@ -21,7 +21,7 @@ concurrency:
 jobs:
   verify:
     name: Verify public release, Pearl recommendation, and discovery rollout
-    runs-on: macos-15-intel
+    runs-on: macos-15
     # No environment: this job uses only github.token, and the live
     # coordinator gate below, not an approval, decides publication.
     permissions:

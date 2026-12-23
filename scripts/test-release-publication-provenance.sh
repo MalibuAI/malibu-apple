@@ -24,7 +24,7 @@ printf 'reviewed release notes\n' > "$work/release-notes.md"
 cat >"$work/release-toolchain.json" <<'EOF'
 {"macos_sdk":{"path":"/Applications/Xcode_26.6.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk","version":"26.5"},"swift":{"driver_version":"1.148.6","version":"Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)"},"xcode":{"build":"17F113","developer_dir":"/Applications/Xcode_26.6.app/Contents/Developer","version":"26.6"}}
 EOF
-# Go-only Pearl runtime releases are signed on the protected macos-15-intel
+# Go-only Pearl runtime releases are signed on the protected arm64 macos-15
 # runner and record the reviewed signer toolchain instead.
 cat >"$work/signer-release-toolchain.json" <<'EOF'
 {"macos_sdk":{"path":"/Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.5.sdk","version":"15.5"},"swift":{"driver_version":"1.120.5","version":"Apple Swift version 6.1.2 (swiftlang-6.1.2.1.2 clang-1700.0.13.5)"},"xcode":{"build":"16F6","developer_dir":"/Applications/Xcode_16.4.app/Contents/Developer","version":"16.4"}}

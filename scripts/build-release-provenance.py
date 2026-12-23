@@ -12,7 +12,7 @@ def fail(message: str) -> None:
 
 args = sys.argv[1:]
 # --signer-toolchain: a Go-only release (Pearl runtime) signed on the protected
-# macos-15-intel runner records the reviewed signer toolchain, not the Swift
+# arm64 macos-15 runner records the reviewed signer toolchain, not the Swift
 # 6.3 build toolchain, because it compiles no Swift.
 toolchain_profile = "build"
 if args[:1] == ["--signer-toolchain"]:

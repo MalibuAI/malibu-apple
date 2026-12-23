@@ -6,9 +6,9 @@ import sys
 
 # Two reviewed profiles. "build" compiles the phase3-binary Swift package and
 # Malibu.app (mlx-swift 0.32.3 declares swift-tools-version 6.3). "signer" is
-# the protected macos-15-intel signer: it only codesigns/notarizes/staples and
-# must stay on macOS 15 for the sealed OpenSSL sequoia bottle, which no Swift
-# 6.3 Xcode ships for. It never compiles the package.
+# the protected arm64 macos-15 signer: it only codesigns/notarizes/staples and
+# must stay on macOS 15 for the sealed OpenSSL arm64_sequoia bottle, and no
+# Swift 6.3 Xcode ships for macOS 15. It never compiles the package.
 PROFILES = {
     "build": {
         "developer_dir": "/Applications/Xcode_26.6.app/Contents/Developer",

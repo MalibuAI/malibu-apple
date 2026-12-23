@@ -285,7 +285,7 @@ exec "$sealed_root/bin/openssl" "$@"'''
 PROTECTED_OPENSSL_OUTPUT_ENV = (
     '          OPENSSL_BIN: ${{ steps.protected_openssl.outputs.bin }}'
 )
-SEALED_OPENSSL_RUNNER = "    runs-on: macos-15-intel"
+SEALED_OPENSSL_RUNNER = "    runs-on: macos-15\n"
 PROTECTED_OPENSSL_CONSUMERS = (
     ("Reverify catalog signatures with sealed verifiers", 0, 0),
     ("Sign + notarize binary", 1, 0),
@@ -296,16 +296,16 @@ PROTECTED_OPENSSL_CONSUMERS = (
 )
 
 
-SWIFT_BUILD_RUNNER = "    runs-on: macos-26-intel"
+SWIFT_BUILD_RUNNER = "    runs-on: macos-26\n"
 
 
 def validate_candidate_openssl(preflight, build_job):
-    # The sealed bottle is reviewed only for macos-15-intel while the Swift
+    # The sealed bottle is reviewed only for arm64 macos-15 while the Swift
     # 6.3 build needs macos-26, so the seal preflight is its own job that the
     # build depends on.
     if preflight.count(SEALED_OPENSSL_RUNNER) != 1:
         raise SystemExit(
-            "candidate release runner must match the reviewed Intel OpenSSL bottle"
+            "candidate release runner must match the reviewed arm64 OpenSSL bottle"
         )
     preflight_step = unique_step(
         preflight, "Preflight protected OpenSSL seal before tag creation"
@@ -319,7 +319,7 @@ def validate_candidate_openssl(preflight, build_job):
             "protected OpenSSL seal preflight must gate candidate packaging"
         )
     if build_job.count(SWIFT_BUILD_RUNNER) != 1:
-        raise SystemExit("release build must run on the Swift 6.3 macos-26-intel image")
+        raise SystemExit("release build must run on the Swift 6.3 arm64 macos-26 image")
     if "install-sealed-release-openssl.sh" in build_job or "GITHUB_ENV" in preflight:
         raise SystemExit(
             "sealed OpenSSL must not be installed on, or exported to, the build image"
@@ -467,7 +467,7 @@ if "platform=macOS,arch=arm64" in package_script:
 def validate_protected_openssl(job):
     if job.count(SEALED_OPENSSL_RUNNER) != 1:
         raise SystemExit(
-            "protected release runner must match the reviewed Intel OpenSSL bottle"
+            "protected release runner must match the reviewed arm64 OpenSSL bottle"
         )
     selector = unique_step(
         job, "Seal OpenSSL 3 for protected release verification"
@@ -579,7 +579,7 @@ for forbidden in (
 ):
     if forbidden in publish:
         raise SystemExit(
-            f"Intel protected publication must not execute an arm64 payload: {forbidden}"
+            f"protected publication must not execute the release payload: {forbidden}"
         )
 for requirement in (
     'signed_provider_arches=$(/usr/bin/lipo -archs "$WORK/macprovider-cli")',
@@ -598,7 +598,7 @@ for requirement in (
 ):
     if publish.count(requirement) != 3:
         raise SystemExit(
-            f"all Intel Tier-2 artifact checks must use the exact non-executing mode: {requirement}"
+            f"all protected Tier-2 artifact checks must use the exact non-executing mode: {requirement}"
         )
 if "environment: production-release" not in publish:
     raise SystemExit("secret-bearing publish job lacks the protected environment")
@@ -721,10 +721,25 @@ else:
 REVIEWED_BOTTLE_URL_LINE = (
     'readonly reviewed_bottle_url="https://ghcr.io/v2/homebrew/core/openssl/3/blobs/sha256:$expected_bottle_sha256"'
 )
+MIRROR_BOTTLE_URL_LINE = (
+    'readonly mirror_bottle_url="https://github.com/MalibuAI/malibu-apple/releases/download/'
+    'sealed-openssl-mirror-3.6.3-1/openssl3-bottle-$expected_bottle_sha256.tar.gz"'
+)
+# GHCR first; only a failed GHCR download falls back to the pinned mirror of
+# the same bytes. Both feed the same digest checks, which never fall back.
 REVIEWED_BOTTLE_FETCH = (
-    "/usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \\\n"
+    "if /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \\\n"
     "  --proto-redir '=https' --tlsv1.2 --retry 3 --retry-connrefused --max-time 600 \\\n"
-    "  -H 'Authorization: Bearer QQ==' -o \"$bottle_path\" \"$reviewed_bottle_url\""
+    "  -H 'Authorization: Bearer QQ==' -o \"$bottle_path\" \"$reviewed_bottle_url\"; then\n"
+    '  echo "reviewed OpenSSL bottle fetched from GHCR" >&2\n'
+    "else\n"
+    '  echo "reviewed OpenSSL bottle is unavailable from GHCR; fetching the pinned mirror" >&2\n'
+    '  rm -f "$bottle_path"\n'
+    "  /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \\\n"
+    "    --proto-redir '=https' --tlsv1.2 --retry 3 --retry-connrefused --max-time 600 \\\n"
+    '    -o "$bottle_path" "$mirror_bottle_url"\n'
+    '  echo "reviewed OpenSSL bottle fetched from the pinned mirror" >&2\n'
+    "fi\n"
 )
 BOTTLE_DIGEST_LINE = (
     'actual_bottle_sha256="$(/usr/bin/shasum -a 256 "$bottle_path" | /usr/bin/awk \'{print $1}\')"'
@@ -746,7 +761,7 @@ FAIL_CLOSED_CHECKS = (
         "fi\n"
     ),
     (
-        'if [ -e "/usr/local/Cellar/openssl@3/$expected_openssl_version" ]; then\n'
+        'if [ -e "$expected_cellar/openssl@3/$expected_openssl_version" ]; then\n'
         '  echo "reviewed OpenSSL keg survived removal" >&2\n'
         "  exit 2\n"
         "fi\n"
@@ -765,8 +780,12 @@ def validate_sealed_openssl_installer(candidate):
         r"^/private/var/macprovider-openssl-[A-Za-z0-9._-]+$",
         'readonly expected_openssl_version="3.6.3"',
         'readonly expected_bottle_rebuild="1"',
-        'readonly expected_bottle_tag="sequoia"',
-        'readonly expected_bottle_sha256="5477285c4ebec45713873ae4002affece39e427c5f1b655c6a3df49c6b90f924"',
+        'readonly expected_arch="arm64"',
+        'readonly expected_macos_major="15"',
+        'readonly expected_bottle_tag="arm64_sequoia"',
+        'readonly expected_cellar="/opt/homebrew/Cellar"',
+        MIRROR_BOTTLE_URL_LINE,
+        'readonly expected_bottle_sha256="f8b0b5b2eda9321265b7483ce7ea167012c32afed73a127e8e18ebe9f1d9dffe"',
         REVIEWED_BOTTLE_URL_LINE,
         'readonly expected_embedded_formula_sha256="204067e3af016bba4246c64454f8a1a8d56916dd2f6d021b7bf5dcd13166374b"',
         REVIEWED_BOTTLE_FETCH,
@@ -778,7 +797,7 @@ def validate_sealed_openssl_installer(candidate):
         'test ! -L "$reviewed_file"',
         'brew uninstall --force --ignore-dependencies openssl@3',
         'brew install --ignore-dependencies --force-bottle "$bottle_path"',
-        'expected_source_root="/usr/local/Cellar/openssl@3/$expected_openssl_version"',
+        'expected_source_root="$expected_cellar/openssl@3/$expected_openssl_version"',
         'receipt.get("poured_from_bottle") is not True',
         'config_root="$source_root/.bottle/etc/openssl@3"',
         'sudo test ! -e "$sealed_root"',
@@ -868,14 +887,25 @@ def validate_sealed_openssl_installer(candidate):
         raise SystemExit(
             "sealed OpenSSL installer must pour only the verified local bottle"
         )
-    # The only network fetch allowed is the one pinned-digest bottle download.
-    if candidate.count("curl") != 1 or candidate.count(REVIEWED_BOTTLE_FETCH) != 1:
+    # The only network fetches allowed are the pinned-digest GHCR download and,
+    # only when it fails, the pinned mirror of the same bytes.
+    if candidate.count("curl") != 2 or candidate.count(REVIEWED_BOTTLE_FETCH) != 1:
         raise SystemExit(
             "sealed OpenSSL installer may only fetch the pinned reviewed bottle digest"
         )
-    if candidate.count("https://") != 1 or candidate.count(REVIEWED_BOTTLE_URL_LINE) != 1:
+    if (
+        candidate.count("https://") != 2
+        or candidate.count(REVIEWED_BOTTLE_URL_LINE) != 1
+        or candidate.count(MIRROR_BOTTLE_URL_LINE) != 1
+        or candidate.count("$reviewed_bottle_url") != 1
+        or candidate.count("$mirror_bottle_url") != 1
+    ):
         raise SystemExit(
-            "sealed OpenSSL installer may only name the pinned GHCR bottle URL"
+            "sealed OpenSSL installer may only name the pinned GHCR and mirror bottle URLs"
+        )
+    if "/usr/local" in candidate or candidate.count("$expected_cellar/openssl@3/") != 2:
+        raise SystemExit(
+            "sealed OpenSSL installer must check the reviewed arm64 Homebrew cellar"
         )
     fetch_position = candidate.find(REVIEWED_BOTTLE_FETCH)
     digest_check_position = candidate.find(
@@ -903,7 +933,7 @@ for description, mutation in (
     (
         "reviewed bottle digest replacement",
         sealed_openssl_installer.replace(
-            "5477285c4ebec45713873ae4002affece39e427c5f1b655c6a3df49c6b90f924",
+            "f8b0b5b2eda9321265b7483ce7ea167012c32afed73a127e8e18ebe9f1d9dffe",
             "0" * 64,
             1,
         ),
@@ -929,6 +959,72 @@ for description, mutation in (
         sealed_openssl_installer.replace(
             "blobs/sha256:$expected_bottle_sha256",
             "blobs/sha256:$1",
+            1,
+        ),
+    ),
+    (
+        "mirror URL host replacement",
+        sealed_openssl_installer.replace(
+            "https://github.com/MalibuAI/malibu-apple/releases/download/",
+            "https://github.com/example/fork/releases/download/",
+            1,
+        ),
+    ),
+    (
+        "mirror URL digest unpinning",
+        sealed_openssl_installer.replace(
+            "openssl3-bottle-$expected_bottle_sha256.tar.gz",
+            "openssl3-bottle-latest.tar.gz",
+            1,
+        ),
+    ),
+    (
+        "mirror https-only redirect removal",
+        sealed_openssl_installer.replace(
+            "    --proto-redir '=https' --tlsv1.2", "    --tlsv1.2", 1
+        ),
+    ),
+    (
+        "mirror fail-closed download removal",
+        sealed_openssl_installer.replace(
+            "  /usr/bin/curl -q --fail ", "  /usr/bin/curl -q ", 1
+        ),
+    ),
+    (
+        "mirror fetch failure swallowed",
+        sealed_openssl_installer.replace(
+            '    -o "$bottle_path" "$mirror_bottle_url"\n',
+            '    -o "$bottle_path" "$mirror_bottle_url" || :\n',
+            1,
+        ),
+    ),
+    (
+        "mirror used without trying GHCR",
+        sealed_openssl_installer.replace(
+            '"$bottle_path" "$reviewed_bottle_url"; then',
+            '"$bottle_path" "$mirror_bottle_url"; then',
+            1,
+        ),
+    ),
+    (
+        "Intel runner guard",
+        sealed_openssl_installer.replace(
+            'readonly expected_arch="arm64"', 'readonly expected_arch="x86_64"', 1
+        ),
+    ),
+    (
+        "Intel Homebrew cellar",
+        sealed_openssl_installer.replace(
+            'readonly expected_cellar="/opt/homebrew/Cellar"',
+            'readonly expected_cellar="/usr/local/Cellar"',
+            1,
+        ),
+    ),
+    (
+        "unpinned cellar path in source root check",
+        sealed_openssl_installer.replace(
+            'expected_source_root="$expected_cellar/openssl@3/$expected_openssl_version"',
+            'expected_source_root="$(brew --cellar)/openssl@3/$expected_openssl_version"',
             1,
         ),
     ),
@@ -987,7 +1083,7 @@ for description, mutation in (
     (
         "keg survival check removal",
         sealed_openssl_installer.replace(
-            'if [ -e "/usr/local/Cellar/openssl@3/$expected_openssl_version" ]; then',
+            'if [ -e "$expected_cellar/openssl@3/$expected_openssl_version" ]; then',
             "if false; then",
             1,
         ),
@@ -1141,6 +1237,19 @@ validate_candidate_openssl(openssl_preflight, build)
 validate_unsigned_candidate_capture(build)
 validate_tier2_verifier_toolchain(build)
 validate_protected_openssl(publish)
+# The sealing workflows run only on Apple Silicon images: the reviewed OpenSSL
+# bottle is arm64-only and GitHub is retiring its Intel macOS runners.
+for sealing_workflow in (
+    "release.yml",
+    "promote-acceptance-candidate.yml",
+    "renew-release-discovery-head.yml",
+    "verify-live-coordinator-release-rollout.yml",
+):
+    sealing_text = (pathlib.Path(sys.argv[1]).resolve().parent / sealing_workflow).read_text(
+        encoding="utf-8"
+    )
+    if "-intel" in sealing_text:
+        raise SystemExit(f"{sealing_workflow} must not use an Intel macOS runner")
 
 
 def validate_sealed_catalog_reverify(job):
@@ -1263,7 +1372,7 @@ candidate_openssl_removal_mutation = openssl_preflight.replace(
 )
 candidate_openssl_runner_mutation = openssl_preflight.replace(
     SEALED_OPENSSL_RUNNER,
-    "    runs-on: macos-26-intel",
+    "    runs-on: macos-15-intel\n",
     1,
 )
 candidate_openssl_ungated_mutation = build.replace("    needs: openssl_preflight\n", "", 1)
@@ -1275,7 +1384,7 @@ protected_openssl_removal_mutation = publish.replace(
 )
 protected_openssl_runner_mutation = publish.replace(
     SEALED_OPENSSL_RUNNER,
-    "    runs-on: macos-15",
+    "    runs-on: macos-15-intel\n",
     1,
 )
 protected_openssl_suppression_mutation = publish.replace(
@@ -1562,7 +1671,6 @@ if transport_verify < transport_publish or anonymous < transport_verify:
     raise SystemExit("rollout must verify immutable and anonymous discovery after publication")
 for requirement in (
     "contents: write",
-    "runs-on: macos-15-intel",
     "anonymous-smoke:",
     "    runs-on: macos-15\n",
     "- name: Seal reviewed OpenSSL 3",
@@ -1617,7 +1725,7 @@ for label, auxiliary, sealed_root, consumer_count in (
     protected_job = auxiliary.split("\n  verify_public:", 1)[0]
     if protected_job.count(SEALED_OPENSSL_RUNNER) != 1:
         raise SystemExit(
-            f"{label} runner must match the reviewed Intel OpenSSL bottle"
+            f"{label} runner must match the reviewed arm64 OpenSSL bottle"
         )
     for requirement in (
         "- name: Seal reviewed OpenSSL 3",

@@ -1918,6 +1918,24 @@ mainland-provider installer handoff.
    `MACPROVIDER_RELEASE_TAG_GPG_FINGERPRINTS`. An unsigned or unapproved tag,
    a tag on another commit, or a lightweight tag is refused. Promotion of 1.8.224, 1.8.230 and 1.8.232 failed
    until this tag was made by hand.
+   Release branch (`release_branch`): `release/cli-v<ver>` must sit on
+   origin at the tag's commit from before promotion until the next release's
+   rollout verification. GitHub refuses `github.token` (HTTP 403 "Resource
+   not accessible by integration") a release whose target commit carries a
+   workflow file that no branch head carries, and main moves on (often with
+   workflow edits) after the cut, so the promotion draft, the rollout
+   verification's discovery transport release and every discovery renewal
+   transport (`renew-release-discovery-head.yml`, which publishes on the
+   current release's commit) need a branch head at that commit. All three
+   workflows check it first (`scripts/require-release-target-branch-head.sh`)
+   and fail with the command to run. `next --run` (`_release-branch <ver>
+   <sha>`) pushes it only when the signed `v<ver>` verifies on that commit and
+   never moves a branch on another commit; after the rollout verification run
+   succeeds, `next --run` (`_release-branch-cleanup <ver>`) deletes the
+   `release/cli-v*` branches of older releases and keeps `v<ver>`'s. Do not
+   delete these branches by hand. The 1.8.329 promotion and rollout
+   verification both hit the 403 until a branch was pushed at the candidate
+   commit by hand.
 8. Physical acceptance (`promote-acceptance-candidate.yml`) publishes the exact
    versioned bytes and moves the fleet; it does not rewrite `binaryVersion`.
 9. `verify-live-coordinator-release-rollout` before publishing discovery.

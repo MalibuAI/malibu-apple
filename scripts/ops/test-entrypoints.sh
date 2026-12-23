@@ -703,6 +703,33 @@ expect_lock_free
 if [ "$(git -C "$W" ls-remote origin "refs/tags/v$CAND^{}" | awk '{print $1}')" = "$B" ] && git -C "$W" verify-tag "v$CAND" 2>/dev/null; then ok; else bad "v$CAND not a verified tag on $B at origin"; fi
 run_rc 0 "cli status with the tag present" scripts/ops/cli-release.sh status
 if [ "$(state_of release_tag)" = "done" ]; then ok; else bad "present tag not done"; fi
+# 7a3: GitHub refuses github.token a release on a commit whose workflow files
+# no branch head carries, so release/cli-v<ver> must sit at the tag's commit
+# before promotion. It is pushed only on a verified signed tag, never moved.
+RB="release/cli-v$CAND"
+if [ "$(state_of release_branch)" = "pending" ]; then ok; else bad "absent release branch not pending"; fi
+expect_next release_branch:mutate
+case "$(next_field command)" in "scripts/ops/cli-release.sh _release-branch $CAND $B") ok ;; *) bad "release branch command: $(next_field command)" ;; esac
+MACPROVIDER_RELEASE_TAG_ALLOWED_SIGNERS="$tmp/keys/absent" run_rc 3 "release branch refused without a verified signed tag" \
+  scripts/ops/cli-release.sh _release-branch "$CAND" "$B"
+expect_err "not a verified signed tag on $B"
+run_rc 3 "release branch refused on a commit the tag does not name" scripts/ops/cli-release.sh _release-branch "$CAND" "$(git -C "$W" rev-parse "$B~1")"
+if [ -z "$(git -C "$tmp/origin.git" for-each-ref "refs/heads/$RB")" ]; then ok; else bad "a refused release branch was pushed"; fi
+git -C "$W" push -q origin "$B~1:refs/heads/$RB"
+run_rc 0 "cli status with the release branch on another commit" scripts/ops/cli-release.sh status
+expect_next release_branch:blocked
+case "$(next_field reason)" in *"refusing to move it"*) ok ;; *) bad "moved-branch reason: $(next_field reason)" ;; esac
+run_rc 3 "release branch on another commit is never moved" scripts/ops/cli-release.sh _release-branch "$CAND" "$B"
+expect_err "refusing to move it"
+git -C "$W" push -q origin ":refs/heads/$RB"
+MACPROVIDER_OPS_OWNER=t run_rc 0 "release_branch pushes the branch at the tag's commit" scripts/ops/cli-release.sh next --run
+expect_lock_free
+if [ "$(git -C "$tmp/origin.git" rev-parse -q --verify "refs/heads/$RB")" = "$B" ]; then ok; else bad "$RB not at $B on origin"; fi
+run_rc 0 "release branch is idempotent" scripts/ops/cli-release.sh _release-branch "$CAND" "$B"
+run_rc 3 "release branch cleanup refused before publication" scripts/ops/cli-release.sh _release-branch-cleanup "$CAND"
+expect_err "is not a published stable release"
+run_rc 0 "cli status with the release branch present" scripts/ops/cli-release.sh status
+if [ "$(state_of release_branch)" = "done" ]; then ok; else bad "present release branch not done"; fi
 expect_next promotion:mutate
 case "$(next_field command)" in
   *"candidate_run_id=111"*"physical_acceptance_confirmed=true"*) ok ;;
@@ -712,7 +739,7 @@ case "$(next_field command)" in "scripts/ops/cli-release.sh _check-registrations
 MACPROVIDER_RELEASE_TAG_ALLOWED_SIGNERS="$tmp/keys/absent" run_rc 0 "cli status without a signer allowlist" scripts/ops/cli-release.sh status
 if [ "$(state_of release_tag)" != "done" ]; then ok; else bad "tag accepted without an explicit signer allowlist"; fi
 case " $(step_ids) " in
-  *" canary_self_check registrations release_tag promotion "*) ok ;;
+  *" canary_self_check registrations release_tag release_branch promotion "*) ok ;;
   *) bad "registrations is not the gate before promotion: $(step_ids)" ;;
 esac
 # The one-time revocation seed is a train step on a repository-mode runtime:
@@ -1029,6 +1056,15 @@ run_rc 0 "cli status after the bump with the identity no longer loaded" scripts/
 expect_next registrations:blocked
 loaded "$CAND"
 printf '3' > "$tmp/svc/rejections"
+# A release branch deleted after publication is offered again only where the
+# rollout verification needs it, after the steps that do not.
+git -C "$W" push -q origin ":refs/heads/release/cli-v$CAND"
+run_rc 0 "cli status after the bump without the release branch" scripts/ops/cli-release.sh status
+expect_next release_branch:mutate
+case "$(next_field command)" in "scripts/ops/cli-release.sh _release-branch $CAND $B") ok ;; *) bad "post-publication release branch command: $(next_field command)" ;; esac
+if [ "$(state_of recommendation_bump)" = "done" ]; then ok; else bad "recommendation_bump not done before the deferred release branch"; fi
+MACPROVIDER_OPS_OWNER=t run_rc 0 "release branch restored after publication" scripts/ops/cli-release.sh next --run
+expect_lock_free
 run_rc 0 "cli status after the bump with historical rejections" scripts/ops/cli-release.sh status
 expect_next verify_live_rollout:mutate
 case "$(next_field command)" in *"_check-privacy-rejections"*"verify-live-coordinator-release-rollout.yml"*) ok ;; *) bad "rollout command: $(next_field command)" ;; esac
@@ -1095,6 +1131,37 @@ if [ "$(cat "$tmp/svc/mirror-env")" = "token=stub-gh-token key=$tmp/mirror-key" 
 run_rc 0 "mirror latest.json matches" scripts/ops/cli-release.sh status
 if [ "$(state_of mirror_latest)" = "done" ]; then ok; else bad "mirror_latest not done once latest.json matches"; fi
 if [ "$(next_field id)" != "mirror_latest" ]; then ok; else bad "mirror_latest still next after it matches"; fi
+# 7a3 after rollout verification: v<ver>'s branch stays (its commit is the
+# discovery target that renew-release-discovery-head.yml publishes on); only
+# the branches of older releases go, and only while v<ver>'s is in place.
+RB="release/cli-v$CAND"
+if [ "$(state_of release_branch)" = "done" ] && [ "$(next_field id)" != "release_branch" ]; then ok; else bad "kept release branch not done: $(state_of release_branch) next=$(next_field id)"; fi
+git -C "$W" push -q origin "$B~1:refs/heads/release/cli-v0.0.1" "$B~1:refs/heads/release/cli-v99.0.0"
+run_rc 0 "cli status with an older and a newer release branch" scripts/ops/cli-release.sh status
+expect_next release_branch:mutate
+case "$(next_field command)" in "scripts/ops/cli-release.sh _release-branch-cleanup $CAND") ok ;; *) bad "cleanup command: $(next_field command)" ;; esac
+git -C "$W" push -q -f origin "$B~1:refs/heads/$RB"
+run_rc 3 "cleanup refuses while v$CAND's branch is not at its commit" scripts/ops/cli-release.sh _release-branch-cleanup "$CAND"
+expect_err "is not at the v$CAND commit"
+if [ -n "$(git -C "$tmp/origin.git" for-each-ref refs/heads/release/cli-v0.0.1)" ]; then ok; else bad "an older branch was deleted without v$CAND's in place"; fi
+git -C "$W" push -q -f origin "$B:refs/heads/$RB"
+MACPROVIDER_OPS_OWNER=t run_rc 0 "older release branches deleted after rollout verification" scripts/ops/cli-release.sh next --run
+expect_lock_free
+if [ -z "$(git -C "$tmp/origin.git" for-each-ref refs/heads/release/cli-v0.0.1)" ]; then ok; else bad "older release branch still on origin after cleanup"; fi
+if [ "$(git -C "$tmp/origin.git" rev-parse -q --verify "refs/heads/$RB")" = "$B" ]; then ok; else bad "cleanup removed or moved v$CAND's own branch"; fi
+if [ -n "$(git -C "$tmp/origin.git" for-each-ref refs/heads/release/cli-v99.0.0)" ]; then ok; else bad "cleanup deleted a newer release's branch"; fi
+run_rc 0 "cleanup is idempotent" scripts/ops/cli-release.sh _release-branch-cleanup "$CAND"
+git -C "$W" push -q origin ":refs/heads/release/cli-v99.0.0"
+run_rc 0 "cli status after the release branch cleanup" scripts/ops/cli-release.sh status
+if [ "$(state_of release_branch)" = "done" ]; then ok; else bad "release branch cleanup not done"; fi
+# A missing branch after the train is offered again: discovery renewal needs it.
+git -C "$W" push -q origin ":refs/heads/$RB"
+run_rc 0 "cli status after the train without the release branch" scripts/ops/cli-release.sh status
+expect_next release_branch:mutate
+case "$(next_field command)" in "scripts/ops/cli-release.sh _release-branch $CAND $B") ok ;; *) bad "post-train release branch command: $(next_field command)" ;; esac
+MACPROVIDER_OPS_OWNER=t run_rc 0 "release branch restored for discovery renewal" scripts/ops/cli-release.sh next --run
+expect_lock_free
+if [ "$(git -C "$tmp/origin.git" rev-parse -q --verify "refs/heads/$RB")" = "$B" ]; then ok; else bad "$RB not restored at $B"; fi
 unset MALIBU_DOWNLOAD_SSH_KEY MALIBU_DOWNLOAD_VPS_HOST
 
 # ==== release-train-status ====================================================

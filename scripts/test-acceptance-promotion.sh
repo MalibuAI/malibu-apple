@@ -19,13 +19,13 @@ import sys
 
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 SEALED_OUTPUT = 'OPENSSL_BIN: ${{ steps.protected_openssl.outputs.bin }}'
-SEALED_RUNNER = "    runs-on: macos-15-intel"
+SEALED_RUNNER = "    runs-on: macos-15\n"
 protected, separator, public_verify = text.partition("\n  verify_public:\n")
 if not separator:
     raise SystemExit("promotion workflow lacks isolated public verification job")
 if protected.count(SEALED_RUNNER) != 1:
     raise SystemExit(
-        "promotion runner must match the reviewed Intel OpenSSL bottle"
+        "promotion runner must match the reviewed arm64 OpenSSL bottle"
     )
 for required in (
     "candidate_run_id:",
@@ -701,5 +701,82 @@ sign_pearl
 printf 'tampered\n' >> "$accepted/autotune-artifacts.json"
 expect_reject artifact-feed-differs-from-binding "${directory_verify[@]}"
 grep -q 'differs from its release.json binding' "$work/artifact-feed-differs-from-binding.out"
+
+# All three release-creating workflows check, before creating a release on the
+# release commit, that a branch head is at it: GitHub refuses github.token
+# (HTTP 403) a release on a commit whose workflow files no branch head
+# carries. The check names the ops step that pushes release/cli-<tag>.
+python3 - "$workflow" "$(dirname "$workflow")/verify-live-coordinator-release-rollout.yml" <<'PY'
+import pathlib
+import sys
+
+check = "bash scripts/require-release-target-branch-head.sh"
+promote = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+rollout = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+protected = promote.partition("\n  verify_public:\n")[0]
+early = protected.find("- name: Require a branch head at the candidate commit")
+if early < 0 or early > protected.find("- name: Verify protected GitHub release posture"):
+    raise SystemExit("promotion must check the candidate branch head before the slow steps")
+if protected.count(check + ' "$GITHUB_REPOSITORY" "$CANDIDATE_SHA" "$TAG"') != 2:
+    raise SystemExit("promotion must check the candidate branch head early and right before the draft")
+draft = protected.index('gh release create "$TAG"')
+if protected.rfind(check, 0, draft) < protected.index("- name: Create and fully verify a numeric draft"):
+    raise SystemExit("promotion must re-check the branch head inside the draft step, before gh release create")
+rollout_check = rollout.find(check + ' "$GITHUB_REPOSITORY" "$target_commit" "$TAG"')
+if rollout_check < 0 or rollout_check > rollout.index('gh release create "$transport_tag"'):
+    raise SystemExit("rollout verification must check the release commit branch head before the discovery release")
+if rollout_check > rollout.index('gh release download "$TAG"'):
+    raise SystemExit("rollout verification must check the branch head before the slow steps")
+renew = (pathlib.Path(sys.argv[1]).parent / "renew-release-discovery-head.yml").read_text(encoding="utf-8")
+renew_check = renew.find(check + ' "$GITHUB_REPOSITORY" "$COMMIT" "$TAG"')
+if renew_check < 0 or renew_check > renew.index("- name: Sign a strictly greater renewal discovery head"):
+    raise SystemExit("discovery renewal must check the target commit branch head before signing")
+for text in (promote, rollout, renew):
+    if "workflows: write" in text:
+        raise SystemExit("release workflows must not request a broader token scope")
+PY
+
+branch_check="$root/scripts/require-release-target-branch-head.sh"
+mkdir -p "$work/gh-bin"
+cat > "$work/gh-bin/gh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_STUB_LOG"
+case "${GH_STUB_MODE:-}" in
+  error) echo "gh: HTTP 500" >&2; exit 1 ;;
+  none) exit 0 ;;
+  heads) printf 'main\nrelease/cli-v1.2.3\n' ;;
+esac
+SH
+chmod +x "$work/gh-bin/gh"
+sha=0123456789abcdef0123456789abcdef01234567
+run_branch_check() { # MODE NAME ARGS...
+  local mode="$1" name="$2"
+  shift 2
+  rm -f "$work/$name.gh"
+  PATH="$work/gh-bin:$PATH" GH_STUB_MODE="$mode" GH_STUB_LOG="$work/$name.gh" \
+    bash "$branch_check" "$@" > "$work/$name.out" 2>&1
+}
+run_branch_check heads branch-head-present owner/repo "$sha" v1.2.3 ||
+  fail "branch head check refused a commit that is a branch head"
+grep -q "is the head of: main release/cli-v1.2.3" "$work/branch-head-present.out" ||
+  fail "branch head check did not name the branches"
+grep -q "repos/owner/repo/commits/$sha/branches-where-head" "$work/branch-head-present.gh" ||
+  fail "branch head check did not ask GitHub for the branches whose head is the commit"
+if run_branch_check none branch-head-absent owner/repo "$sha" v1.2.3; then
+  fail "branch head check passed with no branch head at the commit"
+fi
+grep -q "_release-branch 1.2.3 $sha" "$work/branch-head-absent.out" ||
+  fail "branch head check does not name the ops step that pushes the branch"
+if run_branch_check error branch-head-error owner/repo "$sha" v1.2.3; then
+  fail "branch head check passed when GitHub was unreadable"
+fi
+short_sha="${sha%?}"
+for bad in "owner/repo $short_sha v1.2.3" "owner/repo $sha 1.2.3" "owner $sha v1.2.3" "owner/repo $sha"; do
+  # shellcheck disable=SC2086
+  if run_branch_check heads branch-head-bad-args $bad; then
+    fail "branch head check accepted invalid arguments: $bad"
+  fi
+  [ ! -s "$work/branch-head-bad-args.gh" ] || fail "branch head check called GitHub with invalid arguments: $bad"
+done
 
 printf '[test-acceptance-promotion] ok: exact accepted-byte promotion fails closed\n'

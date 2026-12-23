@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 
 # Build profile: Xcode 26.6 (17F113), Swift 6.3.3, macOS SDK 26.5.
 build_dir=/Applications/Xcode_26.6.app/Contents/Developer
-# Signer profile: the protected macos-15-intel signer, Xcode 16.4 (16F6).
+# Signer profile: the protected arm64 macos-15 signer, Xcode 16.4 (16F6).
 signer_dir=/Applications/Xcode_16.4.app/Contents/Developer
 
 write_build_fixture() {
@@ -16,7 +16,7 @@ write_build_fixture() {
   printf '%s\n' 'swift-driver version: 1.148.6 ' >"$work/swift-driver.txt"
   printf '%s\n' \
     'Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)' \
-    'Target: x86_64-apple-macosx26.0' >"$work/swiftc.txt"
+    'Target: arm64-apple-macosx26.0' >"$work/swiftc.txt"
   printf '%s\n' '26.5' >"$work/sdk-version.txt"
   printf '%s\n' \
     "$build_dir/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk" \
@@ -28,7 +28,7 @@ write_signer_fixture() {
   printf '%s\n' 'swift-driver version: 1.120.5' >"$work/swift-driver.txt"
   printf '%s\n' \
     'Apple Swift version 6.1.2 (swiftlang-6.1.2.1.2 clang-1700.0.13.5)' \
-    'Target: x86_64-apple-macosx15.0' >"$work/swiftc.txt"
+    'Target: arm64-apple-macosx15.0' >"$work/swiftc.txt"
   printf '%s\n' '15.5' >"$work/sdk-version.txt"
   printf '%s\n' \
     "$signer_dir/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.5.sdk" \

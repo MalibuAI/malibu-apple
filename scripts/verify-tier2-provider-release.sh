@@ -178,11 +178,9 @@ write_public_key() {
     printf '%s\n' "$MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM"
     return
   fi
-  awk '
-    /-----BEGIN PUBLIC KEY-----/ { printing = 1 }
-    printing { print }
-    /-----END PUBLIC KEY-----/ { exit }
-  ' "$INSTALL_SH"
+  # Only the PEM block in install.sh's write_checksum_public_key(): install.sh
+  # also names the BEGIN marker in code and embeds the acceptance key.
+  OPENSSL_BIN="$OPENSSL_BIN" bash "$SCRIPT_DIR/extract-installer-release-public-key.sh" "$INSTALL_SH"
 }
 
 checksum_for_asset() {
@@ -485,13 +483,15 @@ download_file "$base/$asset" "$tarball_path" "$asset"
 download_file "$base/checksums.txt" "$checksums_path" "checksums.txt"
 download_file "$base/checksums.txt.sig" "$checksums_sig_path" "checksums.txt.sig"
 
-write_public_key >"$public_key_path"
+write_public_key >"$public_key_path" || die "release signing public key could not be read from $INSTALL_SH"
 if ! grep -q -- "-----BEGIN PUBLIC KEY-----" "$public_key_path"; then
   die "release signing public key was not found in $INSTALL_SH"
 fi
 if grep -q "REPLACE_WITH_MACPROVIDER" "$public_key_path"; then
   die "release signing public key is not configured in install.sh"
 fi
+"$OPENSSL_BIN" pkey -pubin -in "$public_key_path" -noout >/dev/null 2>&1 ||
+  die "release signing public key does not parse as a public key"
 
 "$OPENSSL_BIN" dgst -sha256 \
   -verify "$public_key_path" \

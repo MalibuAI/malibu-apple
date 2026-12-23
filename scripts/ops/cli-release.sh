@@ -85,8 +85,19 @@
 #                           operator's git signing key, checked with git verify-tag; an existing
 #                           tag counts only if its exact remote object verifies; refused when
 #                           v<ver> exists unsigned/untrusted, on another commit, or lightweight
+#   7a3 release_branch      branch release/cli-v<ver> on origin at the tag's commit, kept while
+#                           v<ver> is the release or discovery target. GitHub refuses
+#                           github.token (HTTP 403) a release whose target commit carries a
+#                           workflow file that no branch head carries, so the three
+#                           release-creating workflows (7b, 9 and discovery renewal) need a
+#                           branch head at that commit; each checks it first.
+#                           next --run (_release-branch) pushes it only when the signed v<ver>
+#                           verifies on that commit; never moves a branch on another commit.
+#                           After 9 succeeds, next --run (_release-branch-cleanup) deletes the
+#                           branches of older releases (never v<ver>'s), offered after 9a (before the
+#                           next-cut staging)
 #   7b promotion            promote-acceptance-candidate.yml (+ env approval); only this step
-#                           sets physical_acceptance_confirmed=true, after 4, 6, 6a, 7a and 7a2
+#                           sets physical_acceptance_confirmed=true, after 4, 6, 6a, 7a, 7a2, 7a3
 #   7c install_sh_republish  get-channel install.sh == released dist/install.sh; offered
 #                           right after promotion (before 8) so the scheduled parity alarm,
 #                           which compares against the latest published release, does not
@@ -974,6 +985,65 @@ MACPROVIDER_OPS_OWNER=<session-label> $OPS_DIR/canary-swap.sh swap --version $V
     esac
   fi
 
+  # 7a3. release branch at the tag's commit: GitHub refuses github.token a
+  # release whose target commit carries a workflow file no branch head carries
+  # (HTTP 403), so promotion and rollout verification each need a branch head
+  # at that commit. Kept until rollout verification succeeds, then deleted.
+  local rb_sha="" rb_state="" rb_branch rb_deferred="" rb_cleanup="" rb_repush="" rb_stale=""
+  rb_branch="$(release_branch_name "$V")"
+  if [ "$published" = true ]; then
+    # The published tag's commit; _release-branch itself pushes only when the
+    # signed tag verifies on it.
+    rb_sha="$(git -C "$REPO_ROOT" ls-remote origin "refs/tags/v$V^{}" 2>/dev/null | awk '{print $1}')" || rb_sha=""
+    is_sha40 "$rb_sha" || rb_sha=""
+  elif [ "$tag_state" = on_candidate ]; then
+    rb_sha="$ok_sha"
+  fi
+  rb_state="$(release_branch_state "$V" "$rb_sha")"
+  if [ -n "$verify_ok" ]; then
+    # v$V's commit is now the discovery target, which
+    # renew-release-discovery-head.yml also publishes on: keep its branch and
+    # delete only the branches of the releases before it.
+    rb_stale="$(stale_release_branches "$V")" || rb_stale=""
+    case "$rb_state" in
+      on_candidate)
+        if [ -n "$rb_stale" ]; then
+          step release_branch pending "$rb_branch -> $rb_sha kept; older release branches to delete: $(printf '%s' "$rb_stale" | tr '\n' ' ')"
+          rb_cleanup=1
+        else
+          step release_branch "done" "$rb_branch -> $rb_sha kept while v$V is the discovery target"
+        fi ;;
+      absent)
+        step release_branch pending "$rb_branch absent; discovery renewal publishes on the v$V commit"
+        [ -z "$rb_sha" ] || rb_repush=1 ;;
+      unreadable) step release_branch unknown "cannot read $rb_branch on origin" ;;
+      *) step release_branch pending "$rb_branch on origin is $rb_state, not the v$V commit ${rb_sha:-<unreadable>}" ;;
+    esac
+  elif [ -z "$rb_sha" ]; then
+    step release_branch pending "waits for the signed v$V tag"
+  else
+    case "$rb_state" in
+      on_candidate) step release_branch "done" "$rb_branch -> $rb_sha" ;;
+      absent)
+        step release_branch pending "$rb_branch absent on origin"
+        if [ "$published" = true ]; then rb_deferred=1; else
+          set_next release_branch mutate "Push $rb_branch at the v$V commit $rb_sha" \
+            "scripts/ops/cli-release.sh _release-branch $V $rb_sha"
+          next_meta release_branch "$TRAIN_DOC#promotion-gate-checklist" "none: one branch ref added on origin"
+        fi ;;
+      unreadable)
+        step release_branch unknown "cannot read $rb_branch on origin"
+        # After publication only step 9 needs the branch; it blocks there.
+        [ "$published" = true ] ||
+          set_next release_branch blocked "Read $rb_branch on origin" "" "git ls-remote origin failed" ;;
+      *)
+        step release_branch pending "$rb_state"
+        [ "$published" = true ] ||
+          set_next release_branch blocked "Resolve $rb_branch on origin" "" \
+            "$rb_branch on origin is $rb_state, not the v$V commit $rb_sha; refusing to move it" ;;
+    esac
+  fi
+
   # 7. promotion.
   local cs
   cs="$(marker_field "$OPS_SCOPE" signed_byte_verification 'd.get("checksums_sha256")')"
@@ -993,9 +1063,9 @@ MACPROVIDER_OPS_OWNER=<session-label> $OPS_DIR/canary-swap.sh swap --version $V
       set_next promotion blocked "Promote v$V" "" "production-release group busy: $prod_active"
     elif ! marker_run_matches signed_byte_verification "$ok_id" ||
       ! marker_canary_probe_matches "$ok_sha" || ! canary_self_check_confirmed "$ok_sha" ||
-      ! registrations_live || [ "$tag_state" != on_candidate ]; then
+      ! registrations_live || [ "$tag_state" != on_candidate ] || [ "$rb_state" != on_candidate ]; then
       set_next promotion blocked "Promote v$V" "" \
-        "physical_acceptance_confirmed=true needs verified bytes, canary smoke (and its CB re-check decided), live Pearl registrations and the signed v$V tag for $ok_sha"
+        "physical_acceptance_confirmed=true needs verified bytes, canary smoke (and its CB re-check decided), live Pearl registrations, the signed v$V tag for $ok_sha and $rb_branch at it"
     else
       set_next promotion mutate "Promote acceptance run $ok_id to the public v$V release" \
 "scripts/ops/cli-release.sh _check-registrations $V
@@ -1064,7 +1134,15 @@ gh workflow run promote-acceptance-candidate.yml -R $(gh_repo) --ref main \\
       "gh run watch ${verify_active%%:*} -R $(gh_repo)" "a rollout verification run is in flight; refusing a second dispatch"
   else
     step verify_live_rollout pending ""
-    if [ -n "$prod_active" ]; then
+    if [ -n "$rb_deferred" ]; then
+      set_next release_branch mutate "Push $rb_branch at the v$V commit $rb_sha" \
+        "scripts/ops/cli-release.sh _release-branch $V $rb_sha" \
+        "rollout verification publishes a discovery release on $rb_sha; GitHub refuses it unless a branch head is at that commit"
+      next_meta release_branch "$TRAIN_DOC#promotion-gate-checklist" "none: one branch ref added on origin"
+    elif [ "$rb_state" != on_candidate ]; then
+      set_next verify_live_rollout blocked "Verify the live rollout of v$V" "" \
+        "$rb_branch is ${rb_state:-unknown} on origin; the discovery release needs a branch head at the v$V commit"
+    elif [ -n "$prod_active" ]; then
       set_next verify_live_rollout blocked "Verify the live rollout of v$V" "" "production-release group busy: $prod_active"
     else
       set_next verify_live_rollout mutate "Verify the live coordinator rollout and publish discovery for v$V" \
@@ -1098,6 +1176,21 @@ gh workflow run verify-live-coordinator-release-rollout.yml -R $(gh_repo) --ref 
       [ "$published" != true ] || set_next mirror_latest blocked "Check the release mirror pointer" "" \
         "the mirror latest.json is unreadable (MIRROR_LATEST_URL)" ;;
   esac
+
+  # 7a3 after the rollout verification, offered after 9a so it holds up no
+  # train step: restore v$V's branch for discovery renewal, or delete the
+  # branches of the releases before v$V (their commits are no longer the
+  # discovery target).
+  if [ -n "$rb_repush" ]; then
+    set_next release_branch mutate "Push $rb_branch at the v$V commit $rb_sha" \
+      "scripts/ops/cli-release.sh _release-branch $V $rb_sha" \
+      "renew-release-discovery-head.yml publishes on the v$V commit; GitHub refuses it unless a branch head is at that commit"
+    next_meta release_branch "$TRAIN_DOC#promotion-gate-checklist" "none: one branch ref added on origin"
+  elif [ -n "$rb_cleanup" ]; then
+    set_next release_branch mutate "Delete the release branches older than $rb_branch (rollout verification run $verify_ok succeeded)" \
+      "scripts/ops/cli-release.sh _release-branch-cleanup $V"
+    next_meta release_branch "$TRAIN_DOC#promotion-gate-checklist" "none: branch refs removed on origin"
+  fi
 
   # 10. what 7c could not act on, reported only once 8-9a are settled.
   case "$install_state" in
@@ -1668,6 +1761,99 @@ release_tag() {
   log "pushed signed annotated $tag -> $sha"
 }
 
+# release_branch_name VERSION -> the branch kept at the release commit.
+release_branch_name() { printf 'release/cli-v%s' "$1"; }
+
+# release_branch_state VERSION [SHA] -> absent | on_candidate | on <sha> | unreadable
+release_branch_state() {
+  local ref rows head
+  ref="refs/heads/$(release_branch_name "$1")"
+  rows="$(git -C "$REPO_ROOT" ls-remote origin "$ref" 2>/dev/null)" || { printf 'unreadable'; return; }
+  head="$(printf '%s\n' "$rows" | awk -v r="$ref" '$2 == r {print $1}')"
+  if [ -z "$head" ]; then printf 'absent'
+  elif [ -n "${2-}" ] && [ "$head" = "$2" ]; then printf 'on_candidate'
+  else printf 'on %s' "$head"
+  fi
+}
+
+# _release-branch VERSION SHA
+# Push release/cli-v<ver> at SHA once the signed v<ver> tag verifies on SHA.
+# GitHub refuses github.token a release whose target commit carries a workflow
+# file that no branch head carries (HTTP 403 "Resource not accessible by
+# integration"); this branch head lets promote-acceptance-candidate.yml and
+# verify-live-coordinator-release-rollout.yml create their releases on SHA
+# without a broader token. Idempotent; never moves a branch on another commit.
+release_branch() {
+  local V="${1-}" sha="${2-}" branch state
+  is_semver "$V" && is_sha40 "$sha" || die "usage: _release-branch VERSION SHA"
+  branch="$(release_branch_name "$V")"
+  [ "$(release_tag_state "v$V" "$sha")" = on_candidate ] ||
+    refuse "v$V on origin is not a verified signed tag on $sha; refusing to push $branch"
+  state="$(release_branch_state "$V" "$sha")"
+  case "$state" in
+    on_candidate) log "$branch already at $sha on origin"; return 0 ;;
+    absent) ;;
+    *) refuse "$branch on origin is $state, not $sha; refusing to move it" ;;
+  esac
+  git -C "$REPO_ROOT" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$REPO_ROOT" fetch -q origin "$sha" ||
+    refuse "commit $sha is not available locally or on origin"
+  git -C "$REPO_ROOT" push -q origin "$sha:refs/heads/$branch" || refuse "pushing $branch failed"
+  [ "$(release_branch_state "$V" "$sha")" = on_candidate ] || refuse "origin $branch is not at $sha after the push"
+  log "pushed $branch -> $sha"
+}
+
+# stale_release_branches VERSION -> one line per release/cli-v<x> on origin with x < VERSION
+stale_release_branches() {
+  local x
+  git -C "$REPO_ROOT" ls-remote --heads origin 'refs/heads/release/cli-v*' 2>/dev/null |
+    sed -nE 's#^[0-9a-f]{40}[[:space:]]+refs/heads/release/cli-v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' |
+    while read -r x; do
+      if [ "$(semver_cmp "$x" "$1")" = -1 ]; then release_branch_name "$x"; printf '\n'; fi
+    done
+}
+
+# _release-branch-cleanup VERSION
+# Once v<ver> is published, a rollout verification run succeeded after the
+# publication and release/cli-v<ver> is at the v<ver> commit, delete every
+# release/cli-v<x> with x < ver. v<ver>'s own branch stays: its commit is the
+# discovery target that renew-release-discovery-head.yml publishes on, until
+# the next release's train deletes it here. Each delete carries a lease on the
+# head read just before it.
+release_branch_cleanup() {
+  local V="${1-}" branch sha pub_at verified="" id status concl run_sha created stale old head
+  is_semver "$V" || die "usage: _release-branch-cleanup VERSION"
+  branch="$(release_branch_name "$V")"
+  pub_at="$(gh release view "v$V" -R "$(gh_repo)" --json isPrerelease,isDraft,publishedAt \
+    --jq 'select(.isPrerelease == false and .isDraft == false) | .publishedAt' 2>/dev/null)" || pub_at=""
+  [ -n "$pub_at" ] || refuse "v$V is not a published stable release; the older release branches are still needed"
+  while IFS=$'\t' read -r id status concl run_sha created; do
+    [ -n "$id" ] || continue
+    [ "$status" = completed ] || refuse "rollout verification run $id is $status; the older release branches are still needed"
+    if [ "$concl" = success ] && [[ "$created" > "$pub_at" ]]; then verified="$id"; break; fi
+  done <<EOF
+$(workflow_runs verify-live-coordinator-release-rollout.yml 10)
+EOF
+  [ -n "$verified" ] || refuse "no rollout verification run succeeded after v$V was published; the older release branches are still needed"
+  sha="$(git -C "$REPO_ROOT" ls-remote origin "refs/tags/v$V^{}" 2>/dev/null | awk '{print $1}')"
+  is_sha40 "$sha" && [ "$(release_tag_state "v$V" "$sha")" = on_candidate ] ||
+    refuse "v$V on origin is not a verified signed tag; refusing to touch the release branches"
+  [ "$(release_branch_state "$V" "$sha")" = on_candidate ] ||
+    refuse "$branch is not at the v$V commit $sha; push it first (_release-branch $V $sha), then delete the older ones"
+  stale="$(stale_release_branches "$V")"
+  [ -n "$stale" ] || { log "no release branch older than $branch on origin"; return 0; }
+  while read -r old; do
+    [ -n "$old" ] || continue
+    head="$(git -C "$REPO_ROOT" ls-remote origin "refs/heads/$old" 2>/dev/null | awk -v r="refs/heads/$old" '$2 == r {print $1}')"
+    [ -n "$head" ] || continue
+    git -C "$REPO_ROOT" push -q --force-with-lease="refs/heads/$old:$head" origin ":refs/heads/$old" ||
+      refuse "deleting $old failed"
+    log "deleted $old (superseded by $branch; rollout verification run $verified succeeded)"
+  done <<EOF
+$stale
+EOF
+  [ -z "$(stale_release_branches "$V")" ] || refuse "older release branches are still on origin after the delete"
+}
+
 # _check-privacy-rejections: refuse when the coordinator keeps rejecting
 # privacy advertisements as posture_unapproved_code_identity now. Two samples
 # of the counter PRIVACY_REJECTION_WINDOW_SECONDS apart (default 180 s, three
@@ -1977,6 +2163,8 @@ internal() {
     _verify-candidate) shift; verify_candidate "$@" ;;
     _stage-privacy-identity) shift; stage_privacy_identity "$@" ;;
     _release-tag) shift; release_tag "$@" ;;
+    _release-branch) shift; release_branch "$@" ;;
+    _release-branch-cleanup) shift; release_branch_cleanup "$@" ;;
     _pearl-config) shift; pearl_config "$@" ;;
     _revoke-seed) shift; revoke_seed "$@" ;;
     _check-registrations) shift; check_registrations "$@" ;;

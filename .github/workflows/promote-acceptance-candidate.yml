@@ -36,7 +36,7 @@ concurrency:
 jobs:
   promote:
     name: Publish only the accepted bytes
-    runs-on: macos-15-intel
+    runs-on: macos-15
     environment: production-release
     outputs:
       tag: ${{ steps.request.outputs.tag }}
@@ -80,6 +80,18 @@ jobs:
           printf 'candidate_sha=%s\n' "$CANDIDATE_SHA_INPUT" >> "$GITHUB_OUTPUT"
           printf 'tag=%s\n' "$TAG_INPUT" >> "$GITHUB_OUTPUT"
           printf 'checksums_sha=%s\n' "$CHECKSUMS_SHA_INPUT" >> "$GITHUB_OUTPUT"
+
+      - name: Require a branch head at the candidate commit
+        # GitHub refuses github.token (HTTP 403) a release on a commit whose
+        # workflow files no branch head carries; fail here, not after the
+        # slow steps. scripts/ops/cli-release.sh step release_branch keeps
+        # release/cli-<tag> at the candidate commit.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.request.outputs.tag }}
+          CANDIDATE_SHA: ${{ steps.request.outputs.candidate_sha }}
+        run: bash scripts/require-release-target-branch-head.sh "$GITHUB_REPOSITORY" "$CANDIDATE_SHA" "$TAG"
 
       - name: Verify protected GitHub release posture
         shell: bash
@@ -389,6 +401,7 @@ jobs:
           done < "$accepted/release-assets.txt"
           notes="$RUNNER_TEMP/release-notes.md"
           printf '# macprovider-cli %s\n\nExact bytes promoted after signed physical acceptance.\n' "$TAG" > "$notes"
+          bash scripts/require-release-target-branch-head.sh "$GITHUB_REPOSITORY" "$CANDIDATE_SHA" "$TAG"
           gh release create "$TAG" \
             "${release_assets[@]}" \
             "$accepted/checksums.txt" \

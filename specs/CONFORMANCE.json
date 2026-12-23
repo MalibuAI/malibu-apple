@@ -13082,13 +13082,15 @@
         "phase5-gateway/cmd/relay-blind-client/main.go:privacyResidualRisks",
         "phase5-gateway/internal/router/privacy_class.go:privacyUsageObject",
         "phase5-gateway/internal/router/privacy_class.go:privacyUsageMetadataFor",
-        "phase5-gateway/cmd/relay-blind-client/main.go:privacyLabelStrings"
+        "phase5-gateway/cmd/relay-blind-client/main.go:privacyLabelSets",
+        "phase3-binary/Sources/macprovider-cli/ConsumePrivacyBuyer.swift:ConsumePrivacyDisclosure"
       ],
       "tests": [
         "phase5-gateway/internal/router/privacy_class_test.go:TestPrivacyUsageMetadataExactStrings",
         "phase5-gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientRejectsMissingR020Headers",
         "phase5-gateway/internal/router/privacy_code_bound_test.go:TestPrivacyChatDisclosureFollowsTheEchoedLabel",
-        "phase5-gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientCodeBoundRequirement"
+        "phase5-gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientCodeBoundRequirement",
+        "phase3-binary/Tests/macprovider-cliTests/ConsumePrivacyBuyerTests.swift:testCodeBoundDisclosureAcceptsEitherWholeStringSet"
       ],
       "journeys": [
         "JOURNEY-PRIVACY-CLASS-BETA",
@@ -13536,7 +13538,7 @@
         "phase5-gateway/internal/router/privacy_class.go:privacyUsageMetadataFor",
         "phase5-gateway/internal/router/relay_blind_success.go:relayBlindUpstream",
         "relayblind/reservation_verify.go:VerifyPrivacyReservation",
-        "phase5-gateway/cmd/relay-blind-client/main.go:privacyLabelStrings"
+        "phase5-gateway/cmd/relay-blind-client/main.go:privacyLabelSets"
       ],
       "tests": [
         "phase4-coordinator/internal/buyer/privacy_code_bound_test.go:TestPrivacyCodeBoundRequirementReservesOnlyCodeBoundSessions",

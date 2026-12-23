@@ -525,13 +525,26 @@ struct ConsumePrivacyBuyer: Sendable {
               settlement["usage_settlement"] as? String == "standard_usage_settlement_and_clear_cap_enforcement_still_apply",
               let privacy = meta["privacy"] as? [String: Any] else { throw PrivacyClassError.invalidMaterial }
         try exact(privacy, ["class", "assurance", "scope", "protects", "does_not_protect", "residual_risks", "posture_verified_at_unix"])
-        let disclosure = ConsumePrivacyDisclosure(assurance: assurance)
         guard privacy["class"] as? String == PrivacyClassConstants.v1, privacy["assurance"] as? String == assurance,
-              privacy["scope"] as? String == disclosure.scope,
-              privacy["protects"] as? [String] == disclosure.protects,
-              privacy["does_not_protect"] as? [String] == disclosure.doesNotProtect,
-              privacy["residual_risks"] as? [String] == disclosure.residualRisks,
               try signed(privacy, "posture_verified_at_unix") > 0 else { throw PrivacyClassError.invalidMaterial }
+        // SPEC-049-R020 v0.11.0: accept any one accepted string set whole; a
+        // mix of two sets matches none.
+        // Compare UTF-8 bytes: Swift String equality treats canonically
+        // equivalent characters (U+037E and ";") as equal.
+        func bytes(_ value: Any?) -> [[UInt8]]? {
+            if let text = value as? String { return [Array(text.utf8)] }
+            guard let items = value as? [String] else { return nil }
+            return items.map { Array($0.utf8) }
+        }
+        let scope = bytes(privacy["scope"]), protects = bytes(privacy["protects"])
+        let doesNotProtect = bytes(privacy["does_not_protect"]), residualRisks = bytes(privacy["residual_risks"])
+        let matches = ConsumePrivacyDisclosure.accepted(assurance: assurance).contains { disclosure in
+            privacy["scope"] is String && scope == bytes(disclosure.scope) &&
+                protects == bytes(disclosure.protects) &&
+                doesNotProtect == bytes(disclosure.doesNotProtect) &&
+                residualRisks == bytes(disclosure.residualRisks)
+        }
+        guard matches else { throw PrivacyClassError.invalidMaterial }
     }
 
     private static func object(_ raw: Data, keys: Set<String>? = nil) throws -> [String: Any] {
@@ -635,10 +648,28 @@ private final class ConsumePrivacyHTTP: NSObject, URLSessionDataDelegate, @unche
 
 /// Fixed SPEC-049-R020 strings, kept equal to the reference buyer client.
 struct ConsumePrivacyDisclosure {
+    /// The SPEC-049 version whose `code_bound_attested` strings this value
+    /// holds. The retired device-bound label has only the 0.5.0-era set.
+    enum StringSet: Equatable { case v0_5_0, v0_11_0 }
+
     let assurance: String
+    var stringSet: StringSet = .v0_5_0
+
+    /// Every set a response may carry for `assurance`, each compared whole
+    /// (SPEC-049-R020 v0.11.0): code-bound accepts the 0.5.0 and the 0.11.0
+    /// strings until the gateway emits only the 0.11.0 ones.
+    static func accepted(assurance: String) -> [ConsumePrivacyDisclosure] {
+        let base = ConsumePrivacyDisclosure(assurance: assurance)
+        return base.codeBound ? [base, ConsumePrivacyDisclosure(assurance: assurance, stringSet: .v0_11_0)] : [base]
+    }
+
     var codeBound: Bool { assurance == "code_bound_attested" }
+    private var splitEngine: Bool { codeBound && stringSet == .v0_11_0 }
     var scope: String {
-        codeBound
+        if splitEngine {
+            return "request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintext; split_engine_mode_passes_plaintext_to_a_second_signed_process_over_a_local_socket; ordinary_operator_access_paths_constrained_on_approved_signed_runtime; posture_asserted_by_apple_attested_malibu_app_after_kernel_code_identity_check; label_verified_by_coordinator_not_by_buyer"
+        }
+        return codeBound
             ? "request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintext; ordinary_operator_access_paths_constrained_on_approved_signed_runtime; posture_asserted_by_apple_attested_malibu_app_after_kernel_code_identity_check; label_verified_by_coordinator_not_by_buyer"
             : "request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintext; ordinary_operator_access_paths_constrained_on_approved_signed_runtime; posture_self_attested_device_bound_not_code_bound"
     }
@@ -646,7 +677,8 @@ struct ConsumePrivacyDisclosure {
         ["request_content_from_gateway_and_coordinator", "response_content_from_gateway_and_coordinator",
          "debugger_attach_to_approved_signed_runtime", "core_dumps_of_approved_signed_runtime",
          "prompt_and_completion_in_provider_logs_traces_receipts_and_telemetry", "prompt_and_completion_in_provider_disk_and_conversation_caches",
-         "plaintext_proxy_or_subprocess_runtime_hop", "dev_debug_unsigned_or_unapproved_builds_refused_by_routing",
+         splitEngine ? "plaintext_hop_to_any_program_other_than_the_signed_provider_and_engine" : "plaintext_proxy_or_subprocess_runtime_hop",
+         "dev_debug_unsigned_or_unapproved_builds_refused_by_routing",
          "sip_disabled_hosts_refused_by_routing"] + (codeBound ? ["modified_or_resigned_runtime_binary_refused_by_attested_app_check",
             "modified_or_resigned_malibu_app_cannot_assert_posture", "posture_replay_refused_by_attested_counter"] : [])
     }
@@ -661,8 +693,10 @@ struct ConsumePrivacyDisclosure {
     var residualRisks: [String] {
         let common = ["physical_or_hardware_attack", "gpu_and_unified_memory_residue", "encrypted_swap_and_hibernation_images",
             "compromise_of_the_live_runtime_process", "malicious_signed_release_or_supply_chain"]
-        let tail = ["crash_report_register_and_stack_residue", "secure_boot_level_not_evaluated", "immutable_prompt_strings_not_zeroized",
-            "relays_observe_sizes_timing_and_token_counts", "provider_identity_enrolled_on_first_attested_session",
+        let tail = ["crash_report_register_and_stack_residue", "secure_boot_level_not_evaluated", "immutable_prompt_strings_not_zeroized"]
+            + (splitEngine ? ["split_engine_plaintext_in_two_processes_across_a_local_socket",
+                "split_engine_library_copies_not_locked_or_zeroized", "split_engine_engine_code_identity_checked_by_provider_only"] : [])
+            + ["relays_observe_sizes_timing_and_token_counts", "provider_identity_enrolled_on_first_attested_session",
             "coordinator_operator_signs_provider_identity_directory"]
         if codeBound { return ["kernel_or_firmware_compromise_with_sip_on"] + common + ["compromised_team_signing_key",
             "apple_is_root_of_trust_for_app_attest", "sip_and_full_security_attested_when_app_attest_key_was_attested",

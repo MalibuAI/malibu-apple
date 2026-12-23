@@ -335,8 +335,8 @@ jobs:
         run: make test-byom-discovery-journey
 
   malibu-app-tests:
-    # Malibu app tests plus the installer recovery checks; neither needs the
-    # SwiftPM build, and pairing them balances this job with swift-journeys.
+    # Malibu app and MalibuEnclave tests plus the installer recovery checks; none
+    # needs the CLI SwiftPM build, and pairing them balances this job with swift-journeys.
     name: phase3-binary (Malibu app tests, recovery)
     # Runner label is per job; the macOS/Xcode bump is a one-line edit here.
     runs-on: macos-26
@@ -409,6 +409,20 @@ jobs:
 
       - name: Verify #1189 repair reproduction (real ACLs, mocked launchd)
         run: bash phase3-binary/dist/test/repair_1189_reproduction.test.sh
+
+      - name: Run MalibuEnclave tests on macOS and the iOS Simulator
+        # The package compiles the same EHBP sources as Malibu.app, so it runs
+        # whenever app_swift does.
+        timeout-minutes: 12
+        shell: bash
+        working-directory: phase3-binary/app/MalibuEnclave
+        run: |
+          set -euo pipefail
+          swift test --scratch-path "$RUNNER_TEMP/MalibuEnclaveBuild"
+          xcodebuild test \
+            -scheme MalibuEnclave \
+            -destination 'platform=iOS Simulator,name=iPhone 17' \
+            -derivedDataPath "$RUNNER_TEMP/MalibuEnclaveDerivedData"
 
   swift-tests:
     # Aggregator that keeps the historical `phase3-binary (swift test)` result

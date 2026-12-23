@@ -62,6 +62,8 @@ scripts/ops/catalog-activate.sh status     # catalog / CB / native-MTP policy
 ## Repo Layout
 
 - `phase3-binary/` — Swift `macprovider-cli`, Malibu.app, and provider runtime.
+- `phase3-binary/app/MalibuEnclave/` — Swift library (iOS, macOS) that verifies
+  Malibu's enclave on the device and encrypts chats only to it.
 - `specs/` — Normative protocol specs (`SPEC-NNN-*.md`, `AUTHORITY.json`, `CONFORMANCE.json`).
 
 ## 2-Surface Product Boundary

@@ -592,6 +592,62 @@ for requirement in (
         raise SystemExit(
             f"protected publication must retain non-executing exact-arm64 validation: {requirement}"
         )
+# The protected signer is now an arm64 host that could run the unprivileged
+# build's output while signing secrets are present. Reject any command-position
+# use of a staged payload binary (a quoted payload path that starts a command,
+# is not the continuation of a codesign/lipo/cp argument list, or follows
+# $(, |, ;, && or ||), and require every Tier-2 artifact check to be structural.
+PAYLOAD_PATH = (
+    r'"\$(?:WORK|NOTARY_STAGE|PKG_ROOT|pkg_expand_dir/Payload|tar_payload_dir)'
+    r'/(?:macprovider-cli|malibu-engine)"'
+)
+
+
+def payload_execution_lines(job_text):
+    offenders = []
+    lines = job_text.splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if re.match(PAYLOAD_PATH, stripped) and not (
+            index > 0 and lines[index - 1].rstrip().endswith("\\")
+        ):
+            offenders.append(stripped)
+        if re.search(r"(?:\$\(|\||;|&&)\s*" + PAYLOAD_PATH, line):
+            offenders.append(stripped)
+    return offenders
+
+
+def validate_protected_payload_never_runs(label, job_text):
+    offenders = payload_execution_lines(job_text)
+    if offenders:
+        raise SystemExit(f"{label} must not execute the release payload: {offenders[0]}")
+    checker_calls = len(
+        re.findall(r"scripts/(?:check-tier2-provider-artifact|verify-tier2-provider-release)\.sh", job_text)
+    )
+    if checker_calls != job_text.count("PROVIDER_RUNTIME_MODE=structural"):
+        raise SystemExit(f"{label} Tier-2 checks must all use the non-executing structural mode")
+
+
+validate_protected_payload_never_runs("protected publication", publish)
+for description, mutation in (
+    ("direct payload run", publish.replace(
+        '          codesign --verify --strict --verbose=2 "$WORK/macprovider-cli"\n',
+        '          codesign --verify --strict --verbose=2 "$WORK/macprovider-cli"\n'
+        '          "$WORK/macprovider-cli" --version\n', 1)),
+    ("payload run in substitution", publish.replace(
+        '          codesign --verify --strict --verbose=2 "$WORK/macprovider-cli"\n',
+        '          codesign --verify --strict --verbose=2 "$WORK/macprovider-cli"\n'
+        '          v="$("$WORK/malibu-engine" --version)"\n', 1)),
+    ("executing Tier-2 check", publish.replace(
+        "PROVIDER_RUNTIME_MODE=structural \\\n", "", 1)),
+):
+    if mutation == publish:
+        raise SystemExit(f"payload execution mutation did not apply: {description}")
+    try:
+        validate_protected_payload_never_runs("protected publication", mutation)
+    except SystemExit:
+        continue
+    raise SystemExit(f"{description} mutation unexpectedly passed")
 for requirement in (
     "PROVIDER_RUNTIME_MODE=structural",
     "PROVIDER_EXPECTED_ARCHES=arm64",
@@ -1709,6 +1765,10 @@ for requirement in (
 ):
     if requirement not in rollout:
         raise SystemExit(f"post-publication rollout omits: {requirement}")
+# The verify job and the anonymous smoke now share the arm64 macos-15 label,
+# so pin the smoke job's own runner line.
+if rollout.partition("\n  anonymous-smoke:")[2].count("    runs-on: macos-15\n") != 1:
+    raise SystemExit("rollout anonymous discovery proof must run on the reviewed arm64 macOS runner")
 if "${OPENSSL_BIN:-openssl}" in rollout:
     raise SystemExit("post-publication rollout falls back to PATH-selected OpenSSL")
 renewal = (workflow_dir / "renew-release-discovery-head.yml").read_text(
@@ -1733,6 +1793,7 @@ for label, auxiliary, sealed_root, consumer_count in (
     ),
 ):
     protected_job = auxiliary.split("\n  verify_public:", 1)[0]
+    validate_protected_payload_never_runs(label, protected_job)
     if protected_job.count(SEALED_OPENSSL_RUNNER) != 1:
         raise SystemExit(
             f"{label} runner must match the reviewed arm64 OpenSSL bottle"

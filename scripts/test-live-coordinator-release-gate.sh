@@ -1501,7 +1501,8 @@ def require_rollout(workflow_path):
         or "runs-on: ubuntu-" in workflow
     ):
         raise SystemExit("rollout publication proof must run on the reviewed arm64 macOS runner")
-    if "anonymous-smoke:" not in workflow or "    runs-on: macos-15\n" not in workflow:
+    anonymous_job = workflow.split("\n  anonymous-smoke:", 1)[1] if "\n  anonymous-smoke:" in workflow else ""
+    if anonymous_job.count("    runs-on: macos-15\n") != 1:
         raise SystemExit("rollout anonymous discovery proof must run on the reviewed arm64 macOS runner")
     for required in (
         "- name: Seal reviewed OpenSSL 3",

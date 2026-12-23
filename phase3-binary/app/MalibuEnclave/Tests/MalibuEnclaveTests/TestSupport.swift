@@ -1,5 +1,7 @@
 import CryptoKit
 import Foundation
+import Network
+import os
 import XCTest
 @testable import MalibuEnclave
 
@@ -206,4 +208,65 @@ struct FakeEnclave {
     }
 
     private static func uint32(_ value: Int) -> Bytes { (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
+}
+
+
+/// A plain HTTP server on the loopback interface that records each request's
+/// head as it arrived on the wire.
+final class HeaderCapture: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "HeaderCapture")
+    private let lock = NSLock()
+    private var _requests: [String] = []
+    var requests: [String] { lock.withLock { _requests } }
+    var port: UInt16 { listener.port?.rawValue ?? 0 }
+
+    private init() throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+    }
+
+    static func start() async throws -> HeaderCapture {
+        let server = try HeaderCapture()
+        server.listener.newConnectionHandler = { [server] connection in server.serve(connection) }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            server.listener.stateUpdateHandler = { state in
+                let result: Result<Void, Error>?
+                switch state {
+                case .ready: result = .success(())
+                case .failed(let error): result = .failure(error)
+                default: result = nil
+                }
+                guard let result, resumed.withLock({ done in defer { done = true }; return !done }) else { return }
+                continuation.resume(with: result)
+            }
+            server.listener.start(queue: server.queue)
+        }
+        return server
+    }
+
+    func stop() { listener.cancel() }
+
+    private func serve(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        receive(connection, Data())
+    }
+
+    private func receive(_ connection: NWConnection, _ buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, done, error in
+            var buffer = buffer
+            if let data { buffer.append(data) }
+            if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                lock.withLock { _requests.append(String(decoding: buffer[..<end.lowerBound], as: UTF8.self)) }
+                let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+            } else if done || error != nil {
+                connection.cancel()
+            } else {
+                receive(connection, buffer)
+            }
+        }
+    }
 }

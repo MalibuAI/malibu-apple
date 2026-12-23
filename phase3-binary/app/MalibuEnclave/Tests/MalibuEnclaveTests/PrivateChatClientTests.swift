@@ -47,9 +47,19 @@ final class FakeMalibu: @unchecked Sendable {
         }
     }
 
-    func client(model: String = "test-model", keyLifetime: Duration = .seconds(300)) throws -> PrivateChatClient {
+    /// The release `FakeEnclave` runs unless a test changes it.
+    static let release = String(repeating: "11", count: 32)
+
+    func client(
+        model: String = "test-model",
+        keyLifetime: Duration = .seconds(300),
+        allowed: [String] = [FakeMalibu.release],
+        revoked: [String] = []
+    ) throws -> PrivateChatClient {
         try PrivateChatClient(
-            model: model, apiKey: "test-key", origin: origin, root: FakeEnclave.root,
+            model: model, apiKey: "test-key",
+            allowedReleases: AllowedReleases(allowed), revocations: RevocationList(version: 1, revoked: revoked),
+            origin: origin, root: FakeEnclave.root,
             reference: FakeEnclave(keyConfig: Data()).reference, keyLifetime: keyLifetime, protocolClasses: [StubProtocol.self]
         )
     }
@@ -299,11 +309,16 @@ final class PrivateChatClientTests: XCTestCase {
             guard case .invalidRequest? = await sendError(client, bad) else { return XCTFail(String(decoding: bad, as: UTF8.self)) }
         }
         XCTAssertTrue(malibu.requests.isEmpty)
+        let allowed = try AllowedReleases([FakeMalibu.release]), revoked = try RevocationList(version: 1, revoked: [])
         for model in ["", "a b", "a&model=b", "a\r\nX: y", String(repeating: "a", count: 257)] {
-            XCTAssertThrowsError(try PrivateChatClient(model: model, apiKey: "k"), model)
+            XCTAssertThrowsError(try PrivateChatClient(model: model, apiKey: "k", allowedReleases: allowed, revocations: revoked), model)
         }
-        for key in ["", "a b", "a\nb", "é"] { XCTAssertThrowsError(try PrivateChatClient(model: "m", apiKey: key), key) }
-        XCTAssertThrowsError(try PrivateChatClient(model: "m", apiKey: "k", origin: URL(string: "http://api.malibu.tech")!))
+        for key in ["", "a b", "a\nb", "é"] {
+            XCTAssertThrowsError(try PrivateChatClient(model: "m", apiKey: key, allowedReleases: allowed, revocations: revoked), key)
+        }
+        XCTAssertThrowsError(try PrivateChatClient(
+            model: "m", apiKey: "k", allowedReleases: allowed, revocations: revoked, origin: URL(string: "http://api.malibu.tech")!
+        ))
     }
 
     func testRefusesRepliesTheEnclaveDidNotEncrypt() async throws {
@@ -459,11 +474,107 @@ final class PrivateChatClientTests: XCTestCase {
     }
 
     func testRequestsDoNotDescribeTheDevice() async throws {
-        _ = await (try malibu.client()).verify()
+        malibu.reply = [Data("data: x\n\n".utf8)]
+        _ = try await read(try malibu.client().send(body()))
+        XCTAssertEqual(malibu.requests.count, 3)
         for (request, _) in malibu.requests {
-            XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "MalibuEnclave")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Language"), "en")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "Malibu")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Language"), "")
         }
+    }
+
+    /// What the system itself adds on the wire, which a URLProtocol stub
+    /// cannot see.
+    func testWireHeadersNameOnlyMalibu() async throws {
+        let server = try await HeaderCapture.start()
+        defer { server.stop() }
+        let session = URLSession(configuration: PrivateChatClient.sessionConfiguration(protocolClasses: nil))
+        defer { session.invalidateAndCancel() }
+        _ = try await session.data(from: URL(string: "http://127.0.0.1:\(server.port)/")!)
+        let head = try XCTUnwrap(server.requests.first).lowercased()
+        let lines = head.split(separator: "\r\n").map(String.init)
+        XCTAssertTrue(lines.contains("user-agent: malibu"), head)
+        XCTAssertFalse(head.contains("cfnetwork") || head.contains("darwin"), head)
+        let language = lines.filter { $0.hasPrefix("accept-language:") }
+        XCTAssertTrue(language.allSatisfy { $0.dropFirst("accept-language:".count).trimmingCharacters(in: .whitespaces).isEmpty }, head)
+    }
+
+    // MARK: - Allowed and revoked releases
+
+    func testRefusesAReleaseNotOnTheList() async throws {
+        for allowed in [[], [String(repeating: "22", count: 32)]] {
+            malibu = FakeMalibu()
+            let client = try malibu.client(allowed: allowed)
+            let verification = await client.verify()
+            guard case .failed(let failure) = verification else { return XCTFail("\(allowed)") }
+            XCTAssertEqual(failure.check, .notOnList)
+            XCTAssertEqual(failure.composeHash, FakeMalibu.release)
+            XCTAssertFalse(failure.isUnreachable)
+            guard case .enclaveNotVerified(let sent)? = await sendError(client) else { return XCTFail() }
+            XCTAssertEqual(sent, failure)
+            assertNothingSent()
+        }
+    }
+
+    func testRefusesARevokedReleaseEvenIfListed() async throws {
+        for allowed in [[FakeMalibu.release], []] {
+            malibu = FakeMalibu()
+            let client = try malibu.client(allowed: allowed, revoked: [FakeMalibu.release.uppercased()])
+            guard case .enclaveNotVerified(let failure)? = await sendError(client) else { return XCTFail() }
+            XCTAssertEqual(failure.check, .revokedRelease)
+            XCTAssertEqual(failure.composeHash, FakeMalibu.release)
+            let verification = await client.verify()
+            XCTAssertEqual(verification, .failed(failure))
+            assertNothingSent()
+        }
+    }
+
+    /// The five-minute re-check applies both lists to whatever runs then.
+    func testRefreshRefusesANewReleaseNotOnTheList() async throws {
+        let next = String(repeating: "33", count: 32)
+        for (revoked, check) in [([String](), EnclaveCheck.notOnList), ([next], .revokedRelease)] {
+            malibu = FakeMalibu()
+            malibu.reply = [Data("data: x\n\n".utf8)]
+            let client = try malibu.client(keyLifetime: .zero, revoked: revoked)
+            _ = try await read(client.send(body()))
+            malibu.enclave.events[4].payload = hexBytes(next)!
+            guard case .enclaveNotVerified(let failure)? = await sendError(client) else { return XCTFail("\(check)") }
+            XCTAssertEqual(failure.check, check)
+            XCTAssertEqual(failure.composeHash, next)
+            XCTAssertEqual(malibu.chats.count, 1, "a request left after the release changed")
+        }
+    }
+
+    /// A key change during `send` re-checks the new release before encrypting again.
+    func testKeyChangeRefusesANewReleaseNotOnTheList() async throws {
+        let next = String(repeating: "44", count: 32)
+        for (revoked, check) in [([String](), EnclaveCheck.notOnList), ([next], .revokedRelease)] {
+            malibu = FakeMalibu()
+            malibu.reply = [Data("data: x\n\n".utf8)]
+            let client = try malibu.client(revoked: revoked)
+            _ = try await read(client.send(body()))
+            malibu.rotateKey()
+            malibu.enclave.events[4].payload = hexBytes(next)!
+            guard case .enclaveNotVerified(let failure)? = await sendError(client) else { return XCTFail("\(check)") }
+            XCTAssertEqual(failure.check, check)
+            // The second request went to the old key, which the new enclave cannot read; none followed.
+            XCTAssertEqual(malibu.chats.count, 2)
+            let last = try XCTUnwrap(malibu.chats.last)
+            XCTAssertThrowsError(try malibu.server.decryptFullRequest(
+                encapsulatedKeyHeaderValues: [last.request.value(forHTTPHeaderField: "Ehbp-Encapsulated-Key")!], encryptedBody: last.body))
+        }
+    }
+
+    func testReleaseListsRejectWhatIsNotAHash() throws {
+        for bad in ["", "11", String(repeating: "1", count: 63), String(repeating: "g", count: 64), String(repeating: "1", count: 65), " " + String(repeating: "1", count: 63)] {
+            XCTAssertThrowsError(try AllowedReleases([bad]), bad)
+            XCTAssertThrowsError(try RevocationList(version: 1, revoked: [bad]), bad)
+        }
+        XCTAssertThrowsError(try RevocationList(version: 0, revoked: []))
+        let mixed = String(repeating: "aB", count: 32)
+        XCTAssertTrue(try AllowedReleases([mixed]).contains(mixed.lowercased()))
+        XCTAssertEqual(try AllowedReleases([mixed]).composeHashes, [mixed.lowercased()])
+        XCTAssertFalse(try AllowedReleases([]).contains(FakeMalibu.release))
     }
 
     func testTEEHeader() {
@@ -485,9 +596,17 @@ final class LiveEnclaveTests: XCTestCase {
         guard let model = ProcessInfo.processInfo.environment["MALIBU_LIVE_MODEL"] else {
             throw XCTSkip("MALIBU_LIVE_MODEL is not set")
         }
-        let client = try PrivateChatClient(model: model, apiKey: "unused")
+        // With no release given, every check but the list must pass, and the
+        // failure names the release that is running.
+        let release = ProcessInfo.processInfo.environment["MALIBU_LIVE_RELEASE"]
+        let client = try PrivateChatClient(
+            model: model, apiKey: "unused",
+            allowedReleases: AllowedReleases(release.map { [$0] } ?? []), revocations: RevocationList(version: 1, revoked: [])
+        )
         switch await client.verify() {
         case .verified(let enclave): print("live enclave verified: key \(enclave.keyConfigSHA256), release \(enclave.composeHash)")
+        case .failed(let failure) where release == nil && failure.check == .notOnList:
+            print("live enclave passed every hardware and identity check; release \(failure.composeHash ?? "?")")
         case .failed(let failure): XCTFail("\(failure.check): \(failure.detail)")
         }
     }

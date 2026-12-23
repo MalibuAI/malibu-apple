@@ -29,6 +29,12 @@ public enum EnclaveCheck: String, Sendable, CaseIterable {
     case eventLog
     /// The enclave runs Malibu's app under Malibu's key provider.
     case appIdentity
+    /// The running release is not on the revocation list.
+    case revokedRelease
+    /// The running release is on the app's list of allowed releases. Failing
+    /// only this check means the app needs an update, not that the enclave is
+    /// wrong.
+    case notOnList
 }
 
 /// Which check failed. Nothing was encrypted or sent to the key that failed it.
@@ -41,10 +47,15 @@ public struct EnclaveCheckFailure: Error, Sendable, Equatable {
     /// the device may be offline or Malibu may be unavailable.
     public let isUnreachable: Bool
 
-    init(_ check: EnclaveCheck, _ detail: String, isUnreachable: Bool = false) {
+    /// The running release, set when `check` is `revokedRelease` or
+    /// `notOnList`: every other check passed, so the hash is verified.
+    public let composeHash: String?
+
+    init(_ check: EnclaveCheck, _ detail: String, isUnreachable: Bool = false, composeHash: String? = nil) {
         self.check = check
         self.detail = detail
         self.isUnreachable = isUnreachable
+        self.composeHash = composeHash
     }
 }
 
@@ -56,9 +67,8 @@ public enum EnclaveVerification: Sendable, Equatable {
 /// An enclave that passed every `EnclaveCheck` on this device.
 ///
 /// Not covered: Intel's TCB level and certificate revocation for the host
-/// platform, which need live Intel collateral. The check proves Malibu's app
-/// under Malibu's key provider, not one exact release; `composeHash` names the
-/// release that is running. The attestation carries no timestamp, so a recorded
+/// platform, which need live Intel collateral. `composeHash` names the release
+/// that is running; it is on the app's allowed list and not revoked. The attestation carries no timestamp, so a recorded
 /// one of an enclave that has since stopped still verifies; only that enclave
 /// ever held the matching private key.
 public struct VerifiedEnclave: Sendable, Equatable {

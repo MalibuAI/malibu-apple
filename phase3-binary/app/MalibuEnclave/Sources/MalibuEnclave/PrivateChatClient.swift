@@ -6,7 +6,8 @@ import os
 ///
 /// Before the first request, and again every five minutes or when the enclave's
 /// key changes, the client fetches the enclave's key and hardware attestation,
-/// verifies them on this device, and encrypts to exactly that key. If any check
+/// verifies them on this device, checks that the running release is on the
+/// app's allowed list and not revoked, and encrypts to exactly that key. If any check
 /// fails, `send` throws and nothing is encrypted or sent to that key. There is no
 /// option to skip a check and no plaintext fallback.
 ///
@@ -31,6 +32,8 @@ public actor PrivateChatClient {
     private let origin: URL
     private let root: PCKCertificate
     private let reference: EnclaveReference
+    private let allowedReleases: AllowedReleases
+    private let revocations: RevocationList
     private let keyLifetime: Duration
     /// Key and attestation requests: small, so bounded in total time.
     private let discoverySession: URLSession
@@ -43,14 +46,23 @@ public actor PrivateChatClient {
     ///   - model: The model every request of this client uses. Each model can
     ///     have its own enclave, so use one client per model.
     ///   - apiKey: The buyer's Malibu API key.
-    public init(model: String, apiKey: String) throws {
-        try self.init(model: model, apiKey: apiKey, origin: Self.productionOrigin)
+    ///   - allowedReleases: The enclave releases this app trusts. Every check,
+    ///     including the client's own re-checks, refuses any other release.
+    ///   - revocations: Releases refused even if `allowedReleases` names them.
+    ///     To apply a newer list, make a new client.
+    public init(model: String, apiKey: String, allowedReleases: AllowedReleases, revocations: RevocationList) throws {
+        try self.init(
+            model: model, apiKey: apiKey, allowedReleases: allowedReleases, revocations: revocations,
+            origin: Self.productionOrigin
+        )
     }
 
     /// Tests replace the origin, network stack, root and reference values here.
     init(
         model: String,
         apiKey: String,
+        allowedReleases: AllowedReleases,
+        revocations: RevocationList,
         origin: URL,
         root: PCKCertificate = .intelRoot,
         reference: EnclaveReference = .malibuProduction,
@@ -71,23 +83,33 @@ public actor PrivateChatClient {
         self.origin = origin
         self.root = root
         self.reference = reference
+        self.allowedReleases = allowedReleases
+        self.revocations = revocations
         self.keyLifetime = keyLifetime
 
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil
-        configuration.httpCookieStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        // The defaults name the app, its version, the OS and the user's languages.
-        configuration.httpAdditionalHeaders = ["User-Agent": "MalibuEnclave", "Accept-Language": "en"]
-        if let protocolClasses { configuration.protocolClasses = protocolClasses }
+        let configuration = Self.sessionConfiguration(protocolClasses: protocolClasses)
         // The enclave can take minutes to send the first token.
         configuration.timeoutIntervalForRequest = 300
         chatSession = URLSession(configuration: configuration)
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 20
         discoverySession = URLSession(configuration: configuration)
+    }
+
+    /// No cache, cookies or stored credentials. The system's default headers
+    /// name the app, its version, the OS and the user's languages; these name
+    /// only Malibu. The system adds its own `Accept-Language` when none is set,
+    /// so an empty one is sent instead.
+    static func sessionConfiguration(protocolClasses: [AnyClass]?) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpAdditionalHeaders = ["User-Agent": "Malibu", "Accept-Language": ""]
+        if let protocolClasses { configuration.protocolClasses = protocolClasses }
+        return configuration
     }
 
     deinit {
@@ -190,6 +212,7 @@ public actor PrivateChatClient {
         let enclave = try EnclaveVerifier.verify(
             keyConfig: config, attestation: attestation, now: Date(), root: root, reference: reference
         )
+        try EnclaveVerifier.checkRelease(enclave.composeHash, allowed: allowedReleases, revoked: revocations)
         return VerifiedKey(identity: identity, enclave: enclave, expiresAt: startedAt + keyLifetime)
     }
 

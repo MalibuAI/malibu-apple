@@ -6,7 +6,11 @@ to exactly the key the hardware vouches for. It has no third-party
 dependencies and does not use the Mac inference stack.
 
 ```swift
-let client = try PrivateChatClient(model: model, apiKey: apiKey)
+let client = try PrivateChatClient(
+    model: model, apiKey: apiKey,
+    allowedReleases: AllowedReleases(appReleaseList),          // required; empty refuses all
+    revocations: RevocationList(version: v, revoked: revoked)  // required
+)
 
 switch await client.verify() {            // sends no prompt and no API key
 case .verified(let enclave): show(enclave)
@@ -19,7 +23,7 @@ for try await chunk in reply.body { append(chunk) }
 ```
 
 `send` runs the same checks before the first request, every five minutes, and
-whenever the enclave's key changes. If one fails it throws
+whenever the enclave's key changes, including both release lists. If one fails it throws
 `PrivateChatError.enclaveNotVerified` and encrypts and sends nothing to that key.
 No option skips a check or falls back to plaintext.
 
@@ -32,6 +36,14 @@ the firmware, operating system and app identity from the replayed boot log.
 The rules are those of the other Malibu verifiers (malibu-core `sdk/js` and
 `verify/`), except that app identity is always required here.
 
+Then the running release, named by its compose hash, must not be on the
+`RevocationList` (`revokedRelease`) and must be on the app's `AllowedReleases`
+(`notOnList`). A revoked release fails as revoked even if the allowed list
+names it. Failing only `notOnList` means the app needs an update listing the
+release; `EnclaveCheckFailure.composeHash` names it. The library has no
+default list. The app fetches, verifies and stores its revocation list; to
+apply a newer one, make a new client, which keeps no verified key.
+
 `reply.modelHost` is `.attested` only when the `X-Malibu-TEE` header says so
 *and* the enclave names its evidence in the first event of the encrypted stream.
 The header alone proves nothing, because anyone on the way could write it. A
@@ -42,8 +54,6 @@ must stream.
 
 - The platform's Intel TCB level and certificate revocation, which need live
   Intel collateral.
-- One exact release. The checks prove Malibu's app under Malibu's key provider;
-  `composeHash` names the release that is running.
 - Freshness. A recorded attestation of an enclave that has since stopped still
   verifies. Prompts stay private because only that enclave held the private key.
 - The evidence behind `.attested`. The device relies on the verified enclave for
@@ -52,6 +62,8 @@ must stream.
 
 Malibu's gateway sees the account, model, whether the reply streams, the token
 limit, message sizes and timing. HTTP status codes are not authenticated.
+Requests send `User-Agent: Malibu` and an empty `Accept-Language`, so they
+name neither the app version, the device, the OS nor the user's languages.
 
 ## Changing it
 
@@ -69,5 +81,6 @@ cd phase3-binary/app/MalibuEnclave && xcodebuild test -scheme MalibuEnclave \
 ```
 
 Set `MALIBU_LIVE_MODEL=<model>` to also check the enclave that is live now,
-without sending a prompt. `Tests/MalibuEnclaveTests/Vectors/README.md` describes
+without sending a prompt. Without `MALIBU_LIVE_RELEASE=<compose hash>` it
+passes when every check but the allowed list passes, and prints the release. `Tests/MalibuEnclaveTests/Vectors/README.md` describes
 the shared vectors.

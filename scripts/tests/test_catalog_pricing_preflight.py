@@ -126,6 +126,34 @@ class CatalogPricingPreflightTest(unittest.TestCase):
         result = self.run_check(head, head)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def without_coordinator(self, *, base_rows: dict, head_rows: dict) -> subprocess.CompletedProcess:
+        """This repo's own shape: release directories with no coordinator.yaml."""
+        card = json.loads((STATIC / "rate-card.json").read_bytes())
+        dirs = []
+        for label, rows in (("nb", base_rows), ("nh", head_rows)):
+            out = self.tmp / label
+            out.mkdir()
+            side = dict(card, rows=rows)
+            side["version"] = cr.rate_card_projection_hash(side)
+            (out / "rate-card.json").write_bytes(cr.canonical_bytes(side))
+            shutil.copy(STATIC / "autotune-candidates.json", out / "autotune-candidates.json")
+            (out / "acknowledged-pricing-moves.json").write_bytes(acks_without(ARTIFACT))
+            dirs.append(out)
+        return self.run_check(*dirs)
+
+    def test_removed_routed_row_passes_without_coordinator_yaml(self) -> None:
+        rows = json.loads((STATIC / "rate-card.json").read_bytes())["rows"]
+        routed = dict(rows, **{"example/routed-only-model": rows[ROW]})
+        result = self.without_coordinator(base_rows=routed, head_rows=rows)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_removed_provider_row_fails_without_coordinator_yaml(self) -> None:
+        rows = json.loads((STATIC / "rate-card.json").read_bytes())["rows"]
+        result = self.without_coordinator(
+            base_rows=rows, head_rows={k: v for k, v in rows.items() if k != ROW})
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(f"pricing-unacked-move: served model {ARTIFACT!r} moves rate row {ROW!r} -> 'default'", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,40 +1,40 @@
 {
   "feeds": {
     "autotune-artifacts.json": {
-      "bytes": 42518,
-      "sha256": "25d3665ab372b565fbb13a93fd9170ef62ef34f159b723ddcab85343d6866325",
+      "bytes": 39361,
+      "sha256": "bb0a332ba2703639b693c51776aa96271045d651fcf6416216c0fa56d0e06eb8",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-08-nvidia-uncensored-gguf-v310"
+      "version": "published-2026-12-20-routed-handoff-v324"
     },
     "autotune-candidates.json": {
-      "bytes": 43386,
-      "sha256": "4ef42d6645740e056acdb4ae9974811c24efc2e01c1ace05b71d0e84c1f64f36",
+      "bytes": 43378,
+      "sha256": "4f3f9681a46471b66a9535e27d279d87941d37d190baa57c8c4bc5dcdf11db11",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-08-nvidia-uncensored-gguf-v310"
+      "version": "published-2026-12-20-routed-handoff-v324"
     },
     "continuous-batching-policy.json": {
-      "bytes": 9571,
-      "sha256": "f3d4b757d21516eee25e0ddc6a2b0eecc71f8a3de1a63cf3e1bd6dccdedbc18b",
+      "bytes": 9563,
+      "sha256": "60ccfbd053787d5b1662c3370c126736cc8c2e2214dd26da2b77bda939888b4b",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-08-nvidia-uncensored-gguf-v310"
+      "version": "published-2026-12-20-routed-handoff-v324"
     },
     "demand-rank.json": {
-      "bytes": 4416,
-      "sha256": "f58b97b9b40d169ba27fefab12253479f03efa0001d5e22397748df5d2b12312",
+      "bytes": 4408,
+      "sha256": "1dde55c2e79412b2ee2b616815f42e045ecbe2e0dc561a71e087d186db0968f4",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-08-nvidia-uncensored-gguf-v310"
+      "version": "published-2026-12-20-routed-handoff-v324"
     },
     "native-mtp-admission.json": {
-      "bytes": 94751,
-      "sha256": "26bfbd94cff559c73aac53bc8220e8e32a617bb7f8e4381eb2bb628848d3a0ee",
+      "bytes": 94743,
+      "sha256": "b11c9fd7d89804593ccb650ae2ba664f98729c8ebc5d9721c8a658b7a1f06ea8",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-08-nvidia-uncensored-gguf-v310"
+      "version": "published-2026-12-20-routed-handoff-v324"
     },
     "rate-card.json": {
-      "bytes": 10280,
-      "sha256": "12ad28ad63bd2865afa303d22b5371a27fd465d671b3e2525e0787a0a2dc717c",
+      "bytes": 7201,
+      "sha256": "643507b3961d5797c7e4c8ba73a4f4f727afa02eb340d109ffd2de206185748a",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "08d623a888036b09ea2830e899a04eeb2713fdff85c4e14c307ab0b0b145a353"
+      "version": "f9c2b9285618ef2466d623f94519763ba8e03b4884ad268daea27f010817267b"
     },
     "tier2-catalog.json": {
       "bytes": 15367,
@@ -43,8 +43,8 @@
       "version": "macprovider-tier2-model-catalog-2026-12-04-venice-uncensored-24b-v1"
     }
   },
-  "generated_at": "2026-12-08T00:00:00Z",
+  "generated_at": "2026-12-20T03:06:22Z",
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-08-nvidia-uncensored-gguf-v310",
+  "release_id": "published-2026-12-20-routed-handoff-v324",
   "schema_version": "macprovider.autotune-release.v1"
 }

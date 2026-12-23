@@ -7,7 +7,7 @@ die() {
 }
 
 # Default profile: the Swift 6.3 build toolchain that compiles phase3-binary
-# and Malibu.app. --signer: the protected macos-15-intel signer toolchain, which
+# and Malibu.app. --signer: the protected arm64 macos-15 signer toolchain, which
 # only signs, notarizes, and staples (sealed OpenSSL pins it to macOS 15).
 profile_args=()
 expected_developer_dir="/Applications/Xcode_26.6.app/Contents/Developer"

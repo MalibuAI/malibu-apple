@@ -19,13 +19,13 @@ import sys
 
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 SEALED_OUTPUT = 'OPENSSL_BIN: ${{ steps.protected_openssl.outputs.bin }}'
-SEALED_RUNNER = "    runs-on: macos-15-intel"
+SEALED_RUNNER = "    runs-on: macos-15\n"
 protected, separator, public_verify = text.partition("\n  verify_public:\n")
 if not separator:
     raise SystemExit("promotion workflow lacks isolated public verification job")
 if protected.count(SEALED_RUNNER) != 1:
     raise SystemExit(
-        "promotion runner must match the reviewed Intel OpenSSL bottle"
+        "promotion runner must match the reviewed arm64 OpenSSL bottle"
     )
 for required in (
     "candidate_run_id:",

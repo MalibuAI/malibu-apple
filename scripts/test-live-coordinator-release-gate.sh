@@ -1494,9 +1494,15 @@ def require_rollout(workflow_path):
         raise SystemExit("post-publication rollout proof must share the production serialization")
     if "contents: write" not in workflow or "secrets." in workflow:
         raise SystemExit("post-publication rollout must have only GitHub contents publication authority")
-    if "    runs-on: macos-15-intel" not in workflow or "runs-on: ubuntu-" in workflow:
-        raise SystemExit("rollout publication proof must run on the reviewed Intel macOS runner")
-    if "anonymous-smoke:" not in workflow or "    runs-on: macos-15\n" not in workflow:
+    rollout_verify_job = workflow.split("\n  anonymous-smoke:", 1)[0]
+    if (
+        rollout_verify_job.count("    runs-on: macos-15\n") != 1
+        or "-intel" in workflow
+        or "runs-on: ubuntu-" in workflow
+    ):
+        raise SystemExit("rollout publication proof must run on the reviewed arm64 macOS runner")
+    anonymous_job = re.split(r"\n  [A-Za-z0-9_-]+:\n", workflow.partition("\n  anonymous-smoke:")[2], maxsplit=1)[0]
+    if anonymous_job.count("    runs-on: macos-15\n") != 1:
         raise SystemExit("rollout anonymous discovery proof must run on the reviewed arm64 macOS runner")
     for required in (
         "- name: Seal reviewed OpenSSL 3",

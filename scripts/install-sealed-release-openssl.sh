@@ -1,21 +1,29 @@
 #!/bin/bash
 set -euo pipefail
 
-readonly expected_arch="x86_64"
+readonly expected_arch="arm64"
 readonly expected_macos_major="15"
 readonly expected_openssl_version="3.6.3"
 readonly expected_bottle_rebuild="1"
-readonly expected_bottle_tag="sequoia"
-readonly expected_bottle_sha256="5477285c4ebec45713873ae4002affece39e427c5f1b655c6a3df49c6b90f924"
-# Homebrew no longer publishes x86_64 macOS bottles for openssl@3 (as of the
-# macos-15-intel image 20261215.0925 its formula is 3.5.10 with arm64/Linux
-# bottles only), so the runner's formula API can no longer name this bottle. Fetch the same reviewed 3.6.3 sequoia bottle
-# by its content digest from Homebrew's own GHCR namespace and pour that file.
+readonly expected_bottle_tag="arm64_sequoia"
+readonly expected_bottle_sha256="f8b0b5b2eda9321265b7483ce7ea167012c32afed73a127e8e18ebe9f1d9dffe"
+# The reviewed openssl@3 3.6.3 arm64_sequoia bottle, pinned by content digest.
+# It is the Apple Silicon sibling of the 3.6.3 sequoia bottle the Intel signer
+# used (same Homebrew bottle index, same embedded formula), so the formula API
+# on the runner image never decides what gets poured. Fetch it from Homebrew's
+# own GHCR namespace first. Re-pin procedure and provenance:
+# docs/releases/sealed-openssl-bottle.md.
 readonly reviewed_bottle_url="https://ghcr.io/v2/homebrew/core/openssl/3/blobs/sha256:$expected_bottle_sha256"
+# Only if that download fails (for example the blob is removed), fetch the same
+# bytes from a prerelease of this repository that mirrors them. The digest
+# checks below decide in both cases: a digest mismatch exits and never falls
+# back.
+readonly mirror_bottle_url="https://github.com/MalibuAI/malibu-apple/releases/download/sealed-openssl-mirror-3.6.3-1/openssl3-bottle-$expected_bottle_sha256.tar.gz"
 # Digest of the formula text embedded in that bottle (.brew/openssl@3.rb),
 # which brew loads when it pours a local bottle file. The bottle digest already
 # pins it; this is a second, explicit check.
 readonly expected_embedded_formula_sha256="204067e3af016bba4246c64454f8a1a8d56916dd2f6d021b7bf5dcd13166374b"
+readonly expected_cellar="/opt/homebrew/Cellar"
 
 if [ "$#" -ne 1 ]; then
   echo "usage: $0 /private/var/macprovider-openssl-<name>" >&2
@@ -32,7 +40,7 @@ actual_arch="$(uname -m)"
 actual_macos_major="$(sw_vers -productVersion | cut -d. -f1)"
 if [ "$actual_arch" != "$expected_arch" ] ||
   [ "$actual_macos_major" != "$expected_macos_major" ]; then
-  echo "sealed OpenSSL requires the reviewed macos-15 x86_64 runner" >&2
+  echo "sealed OpenSSL requires the reviewed macos-15 arm64 runner" >&2
   exit 2
 fi
 
@@ -40,9 +48,18 @@ work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/reviewed-openssl.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 bottle_name="openssl@3--$expected_openssl_version.$expected_bottle_tag.bottle.$expected_bottle_rebuild.tar.gz"
 bottle_path="$work/$bottle_name"
-/usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
+if /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
   --proto-redir '=https' --tlsv1.2 --retry 3 --retry-connrefused --max-time 600 \
-  -H 'Authorization: Bearer QQ==' -o "$bottle_path" "$reviewed_bottle_url"
+  -H 'Authorization: Bearer QQ==' -o "$bottle_path" "$reviewed_bottle_url"; then
+  echo "reviewed OpenSSL bottle fetched from GHCR" >&2
+else
+  echo "reviewed OpenSSL bottle is unavailable from GHCR; fetching the pinned mirror" >&2
+  rm -f "$bottle_path"
+  /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
+    --proto-redir '=https' --tlsv1.2 --retry 3 --retry-connrefused --max-time 600 \
+    -o "$bottle_path" "$mirror_bottle_url"
+  echo "reviewed OpenSSL bottle fetched from the pinned mirror" >&2
+fi
 test -f "$bottle_path"
 test ! -L "$bottle_path"
 actual_bottle_sha256="$(/usr/bin/shasum -a 256 "$bottle_path" | /usr/bin/awk '{print $1}')"
@@ -71,7 +88,7 @@ fi
 if HOMEBREW_NO_AUTO_UPDATE=1 brew list --versions openssl@3 >/dev/null 2>&1; then
   HOMEBREW_NO_AUTO_UPDATE=1 brew uninstall --force --ignore-dependencies openssl@3 >&2
 fi
-if [ -e "/usr/local/Cellar/openssl@3/$expected_openssl_version" ]; then
+if [ -e "$expected_cellar/openssl@3/$expected_openssl_version" ]; then
   echo "reviewed OpenSSL keg survived removal" >&2
   exit 2
 fi
@@ -80,7 +97,7 @@ HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 \
   brew install --ignore-dependencies --force-bottle "$bottle_path" >&2
 
 source_root="$(cd "$(brew --prefix openssl@3)" && pwd -P)"
-expected_source_root="/usr/local/Cellar/openssl@3/$expected_openssl_version"
+expected_source_root="$expected_cellar/openssl@3/$expected_openssl_version"
 if [ "$source_root" != "$expected_source_root" ]; then
   echo "reviewed OpenSSL cellar path drifted: $source_root" >&2
   exit 2

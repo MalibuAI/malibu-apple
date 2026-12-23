@@ -229,25 +229,32 @@ final class HeaderCapture: @unchecked Sendable {
 
     static func start() async throws -> HeaderCapture {
         let server = try HeaderCapture()
-        server.listener.newConnectionHandler = { [server] connection in server.serve(connection) }
+        server.listener.newConnectionHandler = { [weak server] connection in server?.serve(connection) }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let resumed = OSAllocatedUnfairLock(initialState: false)
-            server.listener.stateUpdateHandler = { state in
-                let result: Result<Void, Error>?
-                switch state {
-                case .ready: result = .success(())
-                case .failed(let error): result = .failure(error)
-                default: result = nil
-                }
-                guard let result, resumed.withLock({ done in defer { done = true }; return !done }) else { return }
+            let finish: @Sendable (Result<Void, Error>) -> Void = { result in
+                guard resumed.withLock({ done in defer { done = true }; return !done }) else { return }
                 continuation.resume(with: result)
             }
+            server.listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(.success(()))
+                case .failed(let error), .waiting(let error): finish(.failure(error))
+                case .cancelled: finish(.failure(URLError(.cancelled)))
+                default: break
+                }
+            }
             server.listener.start(queue: server.queue)
+            server.queue.asyncAfter(deadline: .now() + 10) { finish(.failure(URLError(.timedOut))) }
         }
         return server
     }
 
-    func stop() { listener.cancel() }
+    func stop() {
+        listener.newConnectionHandler = nil
+        listener.stateUpdateHandler = nil
+        listener.cancel()
+    }
 
     private func serve(_ connection: NWConnection) {
         connection.start(queue: queue)

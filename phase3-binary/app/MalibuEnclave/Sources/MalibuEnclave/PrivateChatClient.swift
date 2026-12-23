@@ -32,8 +32,10 @@ public actor PrivateChatClient {
     private let origin: URL
     private let root: PCKCertificate
     private let reference: EnclaveReference
-    private let allowedReleases: AllowedReleases
-    private let revocations: RevocationList
+    /// The releases this client accepts, as given at creation.
+    public nonisolated let allowedReleases: AllowedReleases
+    /// The revocation list this client enforces, as given at creation.
+    public nonisolated let revocations: RevocationList
     private let keyLifetime: Duration
     /// Key and attestation requests: small, so bounded in total time.
     private let discoverySession: URLSession
@@ -41,6 +43,7 @@ public actor PrivateChatClient {
 
     private var verifiedKey: VerifiedKey?
     private var verification: Task<VerifiedKey, Error>?
+    private var isInvalidated = false
 
     /// - Parameters:
     ///   - model: The model every request of this client uses. Each model can
@@ -107,6 +110,7 @@ public actor PrivateChatClient {
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // Keep the empty Accept-Language: without it the system sends the user's languages.
         configuration.httpAdditionalHeaders = ["User-Agent": "Malibu", "Accept-Language": ""]
         if let protocolClasses { configuration.protocolClasses = protocolClasses }
         return configuration
@@ -117,9 +121,20 @@ public actor PrivateChatClient {
         discoverySession.finishTasksAndInvalidate()
     }
 
+    /// Forgets the verified key and refuses every later `verify` and `send`.
+    /// Call it on a client being replaced, for example by one made with a
+    /// newer revocation list, so nothing still holding it can use the old
+    /// lists. A reply already being read is not stopped.
+    public func invalidate() {
+        isInvalidated = true
+        verifiedKey = nil
+        verification?.cancel()
+    }
+
     /// Checks the enclave now, sending no prompt and no API key. Use it to show
     /// the result before the user types.
     public func verify() async -> EnclaveVerification {
+        guard !isInvalidated else { return .failed(Self.invalidatedFailure) }
         do {
             return .verified(try await refreshKey().enclave)
         } catch {
@@ -136,6 +151,7 @@ public actor PrivateChatClient {
     ///   streaming request, and is known before the first event is delivered.
     /// - Throws: `PrivateChatError`, or `CancellationError`.
     public func send(_ body: Data) async throws -> PrivateReply {
+        guard !isInvalidated else { throw PrivateChatError.invalidRequest("this client was invalidated") }
         let request = try ChatRequest(body, model: model)
         var key = try await currentKey()
         do {
@@ -143,7 +159,11 @@ public actor PrivateChatClient {
         } catch let error as EHBPError where error.code == .keyConfigMismatch {
             // The enclave restarted with a new key and could not read the
             // request. Verify the new key, then encrypt again, once.
-            key = try await replacement(for: key)
+            do {
+                key = try await replacement(for: key)
+            } catch PrivateChatError.enclaveNotVerified(let failure) {
+                throw PrivateChatError.enclaveChangedAfterSend(failure)
+            }
         } catch {
             throw PrivateChatError.wrapping(error)
         }
@@ -170,6 +190,7 @@ public actor PrivateChatClient {
     }
 
     private func keyOrRefusal() async throws -> VerifiedKey {
+        guard !isInvalidated else { throw PrivateChatError.enclaveNotVerified(Self.invalidatedFailure) }
         let key: VerifiedKey
         do {
             key = try await refreshKey()
@@ -190,6 +211,7 @@ public actor PrivateChatClient {
         verification = task
         defer { verification = nil }
         let key = try await task.value
+        guard !isInvalidated else { throw Self.invalidatedFailure }
         verifiedKey = key
         return key
     }
@@ -241,6 +263,8 @@ public actor PrivateChatClient {
             throw EnclaveCheckFailure(check, "\(path) could not be reached (\(error.code.rawValue))", isUnreachable: true)
         }
     }
+
+    private static let invalidatedFailure = EnclaveCheckFailure(.keyDiscovery, "this client was invalidated")
 
     private static func checkFailure(_ error: Error) -> EnclaveCheckFailure {
         error as? EnclaveCheckFailure
@@ -393,10 +417,13 @@ public struct PrivateReply: Sendable {
 }
 
 public enum PrivateChatError: Error, Sendable {
-    /// The enclave did not pass a check, so nothing was sent to it. If the key
-    /// changed during `send`, a first copy had already left, encrypted to the
-    /// key that was verified before.
+    /// The enclave did not pass a check. Nothing of this request left the
+    /// device.
     case enclaveNotVerified(EnclaveCheckFailure)
+    /// The enclave's key changed during `send` and the new one failed a check.
+    /// One copy of the request had already left, encrypted to the key verified
+    /// before; nothing was sent to the new key.
+    case enclaveChangedAfterSend(EnclaveCheckFailure)
     /// The request or client setup is not valid. Nothing was sent.
     case invalidRequest(String)
     /// Malibu answered with an error.

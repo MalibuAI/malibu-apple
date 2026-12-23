@@ -284,10 +284,12 @@ final class PrivateChatClientTests: XCTestCase {
         let client = try malibu.client()
         _ = try await client.send(body())
         malibu.rotateKey(attested: false)
-        guard case .enclaveNotVerified(let failure)? = await sendError(client) else { return XCTFail() }
+        // One copy left, to the key verified before, and the error says so.
+        guard case .enclaveChangedAfterSend(let failure)? = await sendError(client) else { return XCTFail() }
         XCTAssertEqual(failure.check, .keyBinding)
         // Nothing the swapped key can read was ever sent, now or on retry.
-        _ = await sendError(client)
+        guard case .enclaveNotVerified(let again)? = await sendError(client) else { return XCTFail() }
+        XCTAssertEqual(again.check, .keyBinding)
         XCTAssertEqual(malibu.chats.count, 2)
         for chat in malibu.chats {
             XCTAssertThrowsError(try malibu.server.decryptFullRequest(
@@ -484,7 +486,8 @@ final class PrivateChatClientTests: XCTestCase {
     }
 
     /// What the system itself adds on the wire, which a URLProtocol stub
-    /// cannot see.
+    /// cannot see. Plain HTTP/1.1 only: an HTTPS (HTTP/2) capture belongs in
+    /// the app's release checks.
     func testWireHeadersNameOnlyMalibu() async throws {
         let server = try await HeaderCapture.start()
         defer { server.stop() }
@@ -535,7 +538,8 @@ final class PrivateChatClientTests: XCTestCase {
         for (revoked, check) in [([String](), EnclaveCheck.notOnList), ([next], .revokedRelease)] {
             malibu = FakeMalibu()
             malibu.reply = [Data("data: x\n\n".utf8)]
-            let client = try malibu.client(keyLifetime: .zero, revoked: revoked)
+            // In the revoked case the new release is also allowed: revoked still wins.
+            let client = try malibu.client(keyLifetime: .zero, allowed: [FakeMalibu.release] + revoked, revoked: revoked)
             _ = try await read(client.send(body()))
             malibu.enclave.events[4].payload = hexBytes(next)!
             guard case .enclaveNotVerified(let failure)? = await sendError(client) else { return XCTFail("\(check)") }
@@ -551,18 +555,32 @@ final class PrivateChatClientTests: XCTestCase {
         for (revoked, check) in [([String](), EnclaveCheck.notOnList), ([next], .revokedRelease)] {
             malibu = FakeMalibu()
             malibu.reply = [Data("data: x\n\n".utf8)]
-            let client = try malibu.client(revoked: revoked)
+            let client = try malibu.client(allowed: [FakeMalibu.release] + revoked, revoked: revoked)
             _ = try await read(client.send(body()))
             malibu.rotateKey()
             malibu.enclave.events[4].payload = hexBytes(next)!
-            guard case .enclaveNotVerified(let failure)? = await sendError(client) else { return XCTFail("\(check)") }
+            guard case .enclaveChangedAfterSend(let failure)? = await sendError(client) else { return XCTFail("\(check)") }
             XCTAssertEqual(failure.check, check)
+            XCTAssertEqual(failure.composeHash, next)
             // The second request went to the old key, which the new enclave cannot read; none followed.
             XCTAssertEqual(malibu.chats.count, 2)
             let last = try XCTUnwrap(malibu.chats.last)
             XCTAssertThrowsError(try malibu.server.decryptFullRequest(
                 encapsulatedKeyHeaderValues: [last.request.value(forHTTPHeaderField: "Ehbp-Encapsulated-Key")!], encryptedBody: last.body))
         }
+    }
+
+    func testAnInvalidatedClientRefusesEverything() async throws {
+        malibu.reply = [Data("data: x\n\n".utf8)]
+        let client = try malibu.client(revoked: [String(repeating: "55", count: 32)])
+        XCTAssertEqual(client.revocations, try RevocationList(version: 1, revoked: [String(repeating: "55", count: 32)]))
+        XCTAssertEqual(client.allowedReleases, try AllowedReleases([FakeMalibu.release]))
+        _ = try await read(client.send(body()))
+        let before = malibu.requests.count
+        await client.invalidate()
+        guard case .invalidRequest? = await sendError(client) else { return XCTFail() }
+        guard case .failed = await client.verify() else { return XCTFail() }
+        XCTAssertEqual(malibu.requests.count, before)
     }
 
     func testReleaseListsRejectWhatIsNotAHash() throws {
@@ -596,17 +614,19 @@ final class LiveEnclaveTests: XCTestCase {
         guard let model = ProcessInfo.processInfo.environment["MALIBU_LIVE_MODEL"] else {
             throw XCTSkip("MALIBU_LIVE_MODEL is not set")
         }
-        // With no release given, every check but the list must pass, and the
-        // failure names the release that is running.
-        let release = ProcessInfo.processInfo.environment["MALIBU_LIVE_RELEASE"]
+        // MALIBU_LIVE_RELEASE: comma-separated allowed compose hashes. Without
+        // it the test is skipped after every check but the list passed, and
+        // names the release that is running.
+        let releases = ProcessInfo.processInfo.environment["MALIBU_LIVE_RELEASE"]
         let client = try PrivateChatClient(
             model: model, apiKey: "unused",
-            allowedReleases: AllowedReleases(release.map { [$0] } ?? []), revocations: RevocationList(version: 1, revoked: [])
+            allowedReleases: AllowedReleases(releases.map { $0.split(separator: ",").map(String.init) } ?? []),
+            revocations: RevocationList(version: 1, revoked: [])
         )
         switch await client.verify() {
         case .verified(let enclave): print("live enclave verified: key \(enclave.keyConfigSHA256), release \(enclave.composeHash)")
-        case .failed(let failure) where release == nil && failure.check == .notOnList:
-            print("live enclave passed every hardware and identity check; release \(failure.composeHash ?? "?")")
+        case .failed(let failure) where releases == nil && failure.check == .notOnList:
+            throw XCTSkip("every check but the list passed; MALIBU_LIVE_RELEASE is not set; running release \(failure.composeHash ?? "?")")
         case .failed(let failure): XCTFail("\(failure.check): \(failure.detail)")
         }
     }

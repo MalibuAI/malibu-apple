@@ -6,11 +6,10 @@ to exactly the key the hardware vouches for. It has no third-party
 dependencies and does not use the Mac inference stack.
 
 ```swift
-let client = try PrivateChatClient(
-    model: model, apiKey: apiKey,
-    allowedReleases: AllowedReleases(appReleaseList),          // required; empty refuses all
-    revocations: RevocationList(version: v, revoked: revoked)  // required
-)
+// Both lists are required and throw on an entry that is not a compose hash.
+let allowed = try AllowedReleases(appReleaseList)    // empty refuses every release
+let revoked = try RevocationList(version: listVersion, revoked: revokedReleases)
+let client = try PrivateChatClient(model: model, apiKey: apiKey, allowedReleases: allowed, revocations: revoked)
 
 switch await client.verify() {            // sends no prompt and no API key
 case .verified(let enclave): show(enclave)
@@ -42,7 +41,12 @@ Then the running release, named by its compose hash, must not be on the
 names it. Failing only `notOnList` means the app needs an update listing the
 release; `EnclaveCheckFailure.composeHash` names it. The library has no
 default list. The app fetches, verifies and stores its revocation list; to
-apply a newer one, make a new client, which keeps no verified key.
+apply a newer one, make a new client, which keeps no verified key, and call
+`invalidate()` on the old one.
+
+If the enclave's key changes during `send` and the new key fails a check,
+`send` throws `enclaveChangedAfterSend`: one copy had already left, encrypted
+to the key verified before. `enclaveNotVerified` means nothing left.
 
 `reply.modelHost` is `.attested` only when the `X-Malibu-TEE` header says so
 *and* the enclave names its evidence in the first event of the encrypted stream.

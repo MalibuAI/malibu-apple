@@ -14,8 +14,10 @@ images:
 | `renew-release-discovery-head.yml` | `renew` | `macos-15` |
 | `verify-live-coordinator-release-rollout.yml` | `verify` | `macos-15` |
 
-`scripts/test-release-security-posture.sh` fails if any of these workflows
-names an `-intel` runner label.
+The other jobs in these workflows (`verify_provider_runtime`, `verify_public`,
+`anonymous-smoke`) also run on `macos-15`.
+`scripts/test-release-security-posture.sh` fails if any job in these workflows
+names a runner other than `macos-15` or `macos-26`.
 
 ## Pinned bottle
 

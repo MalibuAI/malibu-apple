@@ -593,10 +593,12 @@ for requirement in (
             f"protected publication must retain non-executing exact-arm64 validation: {requirement}"
         )
 # The protected signer is now an arm64 host that could run the unprivileged
-# build's output while signing secrets are present. Reject any command-position
-# use of a staged payload binary (a quoted payload path that starts a command,
-# is not the continuation of a codesign/lipo/cp argument list, or follows
-# $(, |, ;, && or ||), and require every Tier-2 artifact check to be structural.
+# build's output while signing secrets are present. Reject the workflows'
+# spelling of a staged payload binary ("$WORK/macprovider-cli" and the like) in
+# command position (starting a command that is not the continuation of a
+# codesign/lipo/cp argument list, or after $(, |, ;, && or ||), and require
+# every Tier-2 artifact check to be structural. Reviewers still own other
+# spellings.
 PAYLOAD_PATH = (
     r'"\$(?:WORK|NOTARY_STAGE|PKG_ROOT|pkg_expand_dir/Payload|tar_payload_dir)'
     r'/(?:macprovider-cli|malibu-engine)"'
@@ -1767,7 +1769,7 @@ for requirement in (
         raise SystemExit(f"post-publication rollout omits: {requirement}")
 # The verify job and the anonymous smoke now share the arm64 macos-15 label,
 # so pin the smoke job's own runner line.
-if rollout.partition("\n  anonymous-smoke:")[2].count("    runs-on: macos-15\n") != 1:
+if re.split(r"\n  [A-Za-z0-9_-]+:\n", rollout.partition("\n  anonymous-smoke:")[2], maxsplit=1)[0].count("    runs-on: macos-15\n") != 1:
     raise SystemExit("rollout anonymous discovery proof must run on the reviewed arm64 macOS runner")
 if "${OPENSSL_BIN:-openssl}" in rollout:
     raise SystemExit("post-publication rollout falls back to PATH-selected OpenSSL")

@@ -67,8 +67,10 @@ Do this in one reviewed PR whenever the pinned bottle has to change.
 
 ## Pending rollout checks
 
-- [ ] Mirror prerelease `sealed-openssl-mirror-3.6.3-1` exists before the
-      installer change merges, and its asset matches the pinned sha256.
+- [x] Mirror prerelease `sealed-openssl-mirror-3.6.3-1` exists (immutable,
+      not latest), and an anonymous download of its asset matches the pinned
+      sha256. The installer's fallback to it was proven on an arm64 `macos-15`
+      runner with the GHCR blob made unreachable.
 - [ ] The first CLI release after this change passes `openssl_preflight`,
       `build`, `sign_publish`, promotion, renewal and rollout verification on
       the Apple Silicon runners.

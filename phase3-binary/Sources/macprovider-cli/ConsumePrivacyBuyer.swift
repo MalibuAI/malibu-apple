@@ -446,7 +446,10 @@ struct ConsumePrivacyBuyer: Sendable {
             var done = false, final = false
             for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
                 let line = line.last == "\r" ? line.dropLast() : line[...]
-                if line.isEmpty { continue }
+                // SPEC-049 §4.8: empty lines and SSE comment lines (an older
+                // gateway keepalive) carry nothing; raw.count already bounds their
+                // bytes. Any other line that is not a data line is refused.
+                if line.isEmpty || line.hasPrefix(":") { continue }
                 guard !done, line.hasPrefix("data:") else { throw PrivacyClassError.invalidMaterial }
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 if payload == "[DONE]" {

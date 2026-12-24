@@ -166,6 +166,35 @@ final class ConsumePrivacyBuyerTests: XCTestCase {
         XCTAssertThrowsError(try fixture.open(injected))
     }
 
+    // SPEC-049 §4.8: a relay keepalive (empty line or SSE comment line) carries
+    // nothing, wherever it appears, while every other non-data line still fails.
+    func testStreamIgnoresSSECommentKeepalivesOnly() throws {
+        let fixture = try ResponseFixture(stream: true)
+        let wire = Data("data: {\"choices\":[]}\n\n".utf8)
+        let frames = try fixture.frames(plaintext: wire)
+        let raw = try fixture.response(frames: frames)
+        let events = String(decoding: raw, as: UTF8.self).components(separatedBy: "\n\n").filter { !$0.isEmpty }
+        func rebuild(_ parts: [String]) -> Data { Data(parts.map { $0 + "\n\n" }.joined().utf8) }
+
+        var interleaved = [": keepalive", ":"]
+        for event in events { interleaved += [": keepalive\n" + event, ":keepalive"] }
+        interleaved += ["", ": keepalive"]
+        let opened = try fixture.open(rebuild(interleaved))
+        XCTAssertEqual(opened.body, wire)
+        XCTAssertEqual(opened.body, try fixture.open(raw).body)
+
+        for line in ["event: ping", "id: 1", "retry: 1000", "keepalive", " : keepalive", "\t: keepalive", "data", "Data: [DONE]", "\u{FEFF}: keepalive"] {
+            // UTF-8 decoding drops a byte-order mark at the very start of
+            // the body, so the BOM line is checked only after an event.
+            for at in (line.hasPrefix("\u{FEFF}") ? [1, events.count] : [0, 1, events.count]) {
+                var parts = events
+                parts.insert(line, at: at)
+                XCTAssertThrowsError(try fixture.open(rebuild(parts)), "accepted \(line.debugDescription) at \(at)")
+            }
+        }
+        // Keepalive bytes are part of raw, which openResponse bounds as a whole.
+    }
+
     func testOriginalRequestMetadataRejectsDuplicateAndConflictingStream() throws {
         let body = Data("{\"model\":\"model-a\",\"input\":\"hello\",\"max_output_tokens\":32,\"stream\":true}".utf8)
         let copy = body

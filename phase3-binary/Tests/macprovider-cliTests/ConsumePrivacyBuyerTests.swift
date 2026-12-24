@@ -69,6 +69,90 @@ final class ConsumePrivacyBuyerTests: XCTestCase {
         }
     }
 
+    /// SPEC-049-R020 v0.11.0: a code-bound response may carry the 0.5.0 or the
+    /// 0.11.0 strings, each whole; a mix of the two is rejected.
+    func testCodeBoundDisclosureAcceptsEitherWholeStringSet() throws {
+        let codeBound = "code_bound_attested"
+        let old = ConsumePrivacyDisclosure(assurance: codeBound)
+        let new = ConsumePrivacyDisclosure(assurance: codeBound, stringSet: .v0_11_0)
+        XCTAssertEqual(new.protects.count, 12)
+        XCTAssertEqual(new.doesNotProtect, old.doesNotProtect)
+        XCTAssertEqual(new.residualRisks.count, 19)
+        XCTAssertEqual(new.protects[6], "plaintext_hop_to_any_program_other_than_the_signed_provider_and_engine")
+        XCTAssertEqual(Array(new.residualRisks[13..<16]), ["split_engine_plaintext_in_two_processes_across_a_local_socket",
+            "split_engine_library_copies_not_locked_or_zeroized", "split_engine_engine_code_identity_checked_by_provider_only"])
+        XCTAssertEqual(Array(new.residualRisks[0..<13]) + Array(new.residualRisks[16...]), old.residualRisks)
+        XCTAssertEqual(ConsumePrivacyDisclosure.accepted(assurance: codeBound).map(\.stringSet), [.v0_5_0, .v0_11_0])
+        XCTAssertEqual(ConsumePrivacyDisclosure.accepted(assurance: PrivacyClassConstants.assurance).count, 1)
+        // The retired device-bound label ignores the selection.
+        XCTAssertEqual(ConsumePrivacyDisclosure(assurance: PrivacyClassConstants.assurance, stringSet: .v0_11_0).residualRisks,
+                       ConsumePrivacyDisclosure(assurance: PrivacyClassConstants.assurance).residualRisks)
+
+        for stream in [false, true] {
+            let fixture = try ResponseFixture(stream: stream)
+            let wire = Data("{\"id\":\"msg_1\"}".utf8)
+            let frames = try fixture.frames(plaintext: wire)
+            for set in [ConsumePrivacyDisclosure.StringSet.v0_5_0, .v0_11_0] {
+                let opened = try fixture.open(fixture.response(frames: frames, assurance: codeBound, stringSet: set), assurance: codeBound)
+                XCTAssertEqual(opened.body, wire)
+            }
+            let mixes: [([String: Any]) -> [String: Any]] = [
+                { var p = $0; p["scope"] = new.scope; return p },
+                { var p = $0; p["protects"] = new.protects; return p },
+                { var p = $0; p["residual_risks"] = new.residualRisks; return p },
+                { var p = $0; p["scope"] = new.scope; p["residual_risks"] = new.residualRisks; return p },
+            ]
+            for mix in mixes {
+                XCTAssertThrowsError(try fixture.open(fixture.response(frames: frames, assurance: codeBound, alterPrivacy: mix), assurance: codeBound))
+            }
+            XCTAssertThrowsError(try fixture.open(fixture.response(frames: frames, assurance: codeBound, stringSet: .v0_11_0,
+                alterPrivacy: { var p = $0; p["protects"] = old.protects; return p }), assurance: codeBound))
+            // A canonically equivalent lookalike (U+037E for ";") is rejected.
+            XCTAssertThrowsError(try fixture.open(fixture.response(frames: frames, assurance: codeBound, stringSet: .v0_11_0,
+                alterPrivacy: { var p = $0; p["scope"] = new.scope.replacingOccurrences(of: ";", with: "\u{037E}"); return p }),
+                assurance: codeBound))
+            // A device-bound open never accepts the code-bound 0.11.0 strings.
+            XCTAssertThrowsError(try fixture.open(fixture.response(frames: frames, stringSet: .v0_11_0,
+                alterPrivacy: { var p = $0; p["scope"] = new.scope; return p })))
+        }
+    }
+
+    /// The 0.5.0 and 0.11.0 code-bound strings here equal the SPEC-049-R020
+    /// lists in this repository's copy of the spec.
+    func testCodeBoundDisclosureMatchesSpec() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let spec = try String(contentsOf: root.appendingPathComponent("specs/SPEC-049-operator-constrained-privacy-class.md"), encoding: .utf8)
+        for (heading, set) in [("#### Strings for `code_bound_attested` (v0.5.0)", ConsumePrivacyDisclosure.StringSet.v0_5_0),
+                               ("#### Strings for `code_bound_attested` (v0.11.0)", .v0_11_0)] {
+            let parsed = try XCTUnwrap(Self.specStrings(spec, heading: heading), heading)
+            let disclosure = ConsumePrivacyDisclosure(assurance: "code_bound_attested", stringSet: set)
+            XCTAssertEqual(parsed.scope, disclosure.scope, heading)
+            XCTAssertEqual(parsed.lists["protects"], disclosure.protects, heading)
+            XCTAssertEqual(parsed.lists["does_not_protect"], disclosure.doesNotProtect, heading)
+            XCTAssertEqual(parsed.lists["residual_risks"], disclosure.residualRisks, heading)
+        }
+    }
+
+    /// Reads one "Strings for" block of SPEC-049-R020: the scope code block and
+    /// the numbered lists, up to the next heading.
+    private static func specStrings(_ spec: String, heading: String) -> (scope: String, lists: [String: [String]])? {
+        guard let start = spec.range(of: heading + "\n") else { return nil }
+        var scope: String?, lists: [String: [String]] = [:], current: String?, inCode = false
+        for line in spec[start.upperBound...].split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix("#") { break }
+            if line.hasPrefix("```") { inCode.toggle(); continue }
+            if inCode { scope = String(line); continue }
+            if line.hasPrefix("`"), line.hasSuffix("`:") { current = String(line.dropFirst().dropLast(2)); continue }
+            if let current, let dot = line.firstIndex(of: "."), Int(line[..<dot]) != nil,
+               let open = line.firstIndex(of: "`"), let close = line.lastIndex(of: "`"), open < close {
+                lists[current, default: []].append(String(line[line.index(after: open)..<close]))
+            }
+        }
+        guard let scope else { return nil }
+        return (scope, lists)
+    }
+
     func testStreamRequiresCompleteOuterProtocolAndRejectsClearContent() throws {
         let fixture = try ResponseFixture(stream: true)
         let frames = try fixture.frames(plaintext: Data("data: {\"choices\":[]}\n\n".utf8))
@@ -190,16 +274,18 @@ final class ConsumePrivacyBuyerTests: XCTestCase {
         }
 
         func response(frames: [[String: Any]], promptTokens: Int = 7,
-                      assurance: String = PrivacyClassConstants.assurance) throws -> Data {
-            let labels = ConsumePrivacyDisclosure(assurance: assurance)
+                      assurance: String = PrivacyClassConstants.assurance,
+                      stringSet: ConsumePrivacyDisclosure.StringSet = .v0_5_0,
+                      alterPrivacy: ([String: Any]) -> [String: Any] = { $0 }) throws -> Data {
+            let labels = ConsumePrivacyDisclosure(assurance: assurance, stringSet: stringSet)
             let usage: [String: Any] = ["prompt_tokens": promptTokens, "completion_tokens": 3, "total_tokens": promptTokens + 3,
                 "macprovider": ["requested_privacy_mode": "relay_blind_required", "effective_privacy_outcome": "relay_blind_satisfied",
                     "scope": "request_content_hidden_from_relays; provider_reads_request; responses_visible_to_relays",
                     "settlement": ["verified_model_settlement": "unavailable_for_relay_blind_request",
                                    "usage_settlement": "standard_usage_settlement_and_clear_cap_enforcement_still_apply"],
-                    "privacy": ["class": PrivacyClassConstants.v1, "assurance": assurance, "scope": labels.scope,
+                    "privacy": alterPrivacy(["class": PrivacyClassConstants.v1, "assurance": assurance, "scope": labels.scope,
                         "protects": labels.protects, "does_not_protect": labels.doesNotProtect,
-                        "residual_risks": labels.residualRisks, "posture_verified_at_unix": 1]]]
+                        "residual_risks": labels.residualRisks, "posture_verified_at_unix": 1])]]
             if !stream {
                 return try JSONSerialization.data(withJSONObject: ["object": PrivacyClassConstants.responseObject,
                     "version": PrivacyClassConstants.responseVersion, "frames": frames, "usage": usage])
@@ -212,11 +298,12 @@ final class ConsumePrivacyBuyerTests: XCTestCase {
             return result
         }
 
-        func open(_ raw: Data, requestID: String? = nil) throws -> (body: Data, usage: Data) {
+        func open(_ raw: Data, requestID: String? = nil,
+                  assurance: String = PrivacyClassConstants.assurance) throws -> (body: Data, usage: Data) {
             let keys = try PrivacyResponseSealer.derive(sharedSecret: secret, aad: aad)
             return try ConsumePrivacyBuyer.openResponse(raw, streaming: stream, responseKey: keys.key,
                 noncePrefix: keys.noncePrefix, digest: digest, kid: kid, requestID: requestID ?? self.requestID,
-                model: "model-a", inputCap: 100, outputCap: 32, assurance: PrivacyClassConstants.assurance)
+                model: "model-a", inputCap: 100, outputCap: 32, assurance: assurance)
         }
     }
 

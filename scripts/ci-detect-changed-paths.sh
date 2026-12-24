@@ -239,7 +239,8 @@ classify() {
       scripts/build-local-consumer-endpoint-journey-result.py|\
       scripts/native_mtp_journey_evidence.py|scripts/pool_promotion_transition.py|\
       scripts/privacy_class_beta_journey_evidence.py|\
-      scripts/check_mlx_core_streams.py|scripts/read_swiftpm_pins.py)
+      scripts/check_mlx_core_streams.py|scripts/read_swiftpm_pins.py|\
+      specs/SPEC-049-operator-constrained-privacy-class.md)
         cli_swift=true
         matched_cli_swift=$((matched_cli_swift + 1))
         hit_swift=1 ;;

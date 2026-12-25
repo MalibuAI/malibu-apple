@@ -17,6 +17,9 @@ final class FakeMalibu: @unchecked Sendable {
     private let lock = NSLock()
     private var _server = EHBPServerIdentity()
     private var _enclave: FakeEnclave
+    /// Like Malibu, one attestation (so one quote) per enclave state: it is
+    /// signed again only after the enclave changes or `requote()`.
+    private var _attestation: Data?
     private var _chatHeaders = ["X-Malibu-TEE": "v=1; ehbp=rfc9458; attestation=client-verify; upstream=gpu-tee-attested"]
     private var _reply: [Data] = []
     private var _requests: [(request: URLRequest, body: Data)] = []
@@ -30,7 +33,7 @@ final class FakeMalibu: @unchecked Sendable {
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T { try lock.withLock(body) }
 
-    var enclave: FakeEnclave { get { locked { _enclave } } set { locked { _enclave = newValue } } }
+    var enclave: FakeEnclave { get { locked { _enclave } } set { locked { _enclave = newValue; _attestation = nil } } }
     var chatHeaders: [String: String] { get { locked { _chatHeaders } } set { locked { _chatHeaders = newValue } } }
     var reply: [Data] { get { locked { _reply } } set { locked { _reply = newValue } } }
     var override: (@Sendable (URLRequest) -> Response?)? { get { locked { _override } } set { locked { _override = newValue } } }
@@ -44,6 +47,21 @@ final class FakeMalibu: @unchecked Sendable {
         locked {
             _server = EHBPServerIdentity()
             if attested { _enclave.keyConfig = _server.configBytes }
+            _attestation = nil
+        }
+    }
+
+    /// The same enclave and key signed by the hardware again: every field is
+    /// unchanged, but the quote's signatures (and the fake's certificates) differ.
+    func requote() { locked { _attestation = nil } }
+
+    /// The attestation Malibu serves now.
+    func attestation() -> Data {
+        locked {
+            if let _attestation { return _attestation }
+            let fresh = try! JSONSerialization.data(withJSONObject: _enclave.bundle)
+            _attestation = fresh
+            return fresh
         }
     }
 
@@ -71,8 +89,7 @@ final class FakeMalibu: @unchecked Sendable {
         case "/.well-known/hpke-keys":
             return Response(headers: ["Content-Type": "application/ohttp-keys"], chunks: [server.configBytes])
         case "/v1/ehbp/attestation":
-            let bundle = try! JSONSerialization.data(withJSONObject: enclave.bundle)
-            return Response(headers: ["Content-Type": "application/json"], chunks: [bundle])
+            return Response(headers: ["Content-Type": "application/json"], chunks: [attestation()])
         default:
             return seal(request, body)
         }
@@ -394,6 +411,33 @@ final class PrivateChatClientTests: XCTestCase {
         XCTAssertNotEqual(changed.confinementHash, approved.confinementHash)
         guard case .requiredKeyNotCurrent(let current)? = await approvedSendError(client, approved) else { return XCTFail() }
         XCTAssertEqual(current.confinementHash, changed.confinementHash)
+        XCTAssertEqual(malibu.chats.count, 1)
+    }
+
+    /// The quote the caller appraised is the one `send(_:to:)` pins: the same
+    /// key re-quoted is refused until the new quote is approved.
+    func testApprovedRefusesTheSameEnclaveWithAnotherQuote() async throws {
+        malibu.reply = [Data("data: x\n\n".utf8)]
+        let client = try malibu.client(keyLifetime: .zero)
+        let approved = try await verifiedEnclave(client)
+        let served = try JSONSerialization.jsonObject(with: malibu.attestation()) as! [String: Any]
+        XCTAssertEqual(approved.tdxQuote, Data(hexBytes(served["quote"] as! String)!))
+        // Re-verified with the same quote: still the approved enclave.
+        let again = try await verifiedEnclave(client)
+        XCTAssertEqual(again.tdxQuote, approved.tdxQuote)
+        XCTAssertTrue(again.isSameEnclave(as: approved))
+
+        malibu.requote()
+        guard case .requiredKeyNotCurrent(let current)? = await approvedSendError(client, approved) else { return XCTFail() }
+        XCTAssertEqual(current.keyConfigSHA256, approved.keyConfigSHA256)
+        XCTAssertEqual(current.composeHash, approved.composeHash)
+        XCTAssertNotEqual(current.tdxQuote, approved.tdxQuote)
+        XCTAssertFalse(current.isSameEnclave(as: approved))
+        assertNothingSent()
+        // Recovery: only the quote differs, so the caller re-appraises the new
+        // quote and sends to the enclave it now carries.
+        XCTAssertTrue(current.differsOnlyByQuote(from: approved))
+        _ = try await read(client.send(body(), to: current))
         XCTAssertEqual(malibu.chats.count, 1)
     }
 

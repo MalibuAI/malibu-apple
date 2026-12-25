@@ -125,6 +125,14 @@ final class SharedVectorTests: XCTestCase {
         let attestation = try JSONSerialization.data(withJSONObject: live["bundle"]!)
         let (quote, _) = try EnclaveVerifier.verifyQuote(keyConfig: keys, attestation: attestation, now: now, root: .intelRoot)
         XCTAssertEqual(quote.version, 4)
+        // The bytes kept for `VerifiedEnclave.tdxQuote` are the bundle's quote
+        // without padding.
+        let served = try XCTUnwrap(hexBytes((live["bundle"] as! [String: Any])["quote"] as! String))
+        XCTAssertTrue(served.starts(with: quote.signedQuote))
+        XCTAssertTrue(served.dropFirst(quote.signedQuote.count).allSatisfy { $0 == 0 })
+        XCTAssertEqual(quote.signedQuote.count, 636 + Int(served.uint32LE(at: 632)))
+        XCTAssertEqual(try PCKCertificate.pemChain(quote.pckChainPEM).count, 3)
+        XCTAssertNotNil(served.firstRange(of: quote.pckChainPEM))
         XCTAssertEqual(hexString(quote.mrtd), EnclaveReference.malibuProduction.images[0].mrtd)
         // The capture has no event log, so it cannot prove app identity.
         assertFails(.eventLog) { try EnclaveVerifier.verify(keyConfig: keys, attestation: attestation, now: now) }

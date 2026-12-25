@@ -94,6 +94,8 @@ struct FakeEnclave {
     /// The confinement hash the enclave declares and signs; none when nil.
     var confinement: Bytes?
     var embeddedRoot = Self.root.der
+    /// Appended to the PEM chain inside the quote, as Intel's NUL terminator.
+    var pckChainTrailer = Bytes()
 
     init(keyConfig: Data) { self.keyConfig = keyConfig }
 
@@ -146,7 +148,7 @@ struct FakeEnclave {
         report.replaceSubrange(320..<352, with: sha256((vouchesForAttestationKey ? publicKey : Bytes(repeating: 1, count: 64)) + authData))
 
         let certification = report + Self.sign(report, forgedSigner.qe ? stranger : leafKey)
-            + [32, 0] + authData + [5, 0] + Self.uint32(pem.utf8.count) + Bytes(pem.utf8)
+            + [32, 0] + authData + [5, 0] + Self.uint32(pem.utf8.count + pckChainTrailer.count) + Bytes(pem.utf8) + pckChainTrailer
         let signed = Self.sign(header + body, forgedSigner.quote ? stranger : attestationKey) + publicKey
             + [6, 0] + Self.uint32(certification.count) + certification
         return header + body + Self.uint32(signed.count) + signed

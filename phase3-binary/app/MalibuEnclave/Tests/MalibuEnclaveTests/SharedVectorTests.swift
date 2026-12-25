@@ -48,6 +48,7 @@ final class SharedVectorTests: XCTestCase {
                 let enclave = try EnclaveVerifier.verify(keyConfig: keys, attestation: attestation, now: now)
                 XCTAssertEqual(enclave.appID, EnclaveReference.malibuProduction.appID)
                 XCTAssertEqual(enclave.keyConfigSHA256, bundle["ohttp_keys_sha256"] as? String)
+                XCTAssertEqual(enclave.confinementHash, bundle["confinement_hash"] as? String)
             }
         }
     }

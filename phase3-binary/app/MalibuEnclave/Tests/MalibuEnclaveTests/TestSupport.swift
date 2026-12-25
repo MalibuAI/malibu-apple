@@ -91,9 +91,13 @@ struct FakeEnclave {
     /// Signs with a key other than the one the certificates or QE name.
     var forgedSigner = (leaf: false, qe: false, quote: false)
     var signedReportData: Bytes?
+    /// The confinement hash the enclave declares and signs; none when nil.
+    var confinement: Bytes?
     var embeddedRoot = Self.root.der
 
     init(keyConfig: Data) { self.keyConfig = keyConfig }
+
+    var reportData: Bytes { signedReportData ?? sha256(keyConfig) + (confinement ?? Bytes(repeating: 0, count: 32)) }
 
     var registers: [Bytes] {
         var out = [Bytes](repeating: Bytes(repeating: 0, count: 48), count: 4)
@@ -130,7 +134,7 @@ struct FakeEnclave {
         body.replaceSubrange(120..<128, with: tdAttributes)
         body.replaceSubrange(136..<184, with: mrtd)
         body.replaceSubrange(328..<520, with: registers.flatMap { $0 })
-        body.replaceSubrange(520..<584, with: signedReportData ?? sha256(keyConfig) + Bytes(repeating: 0, count: 32))
+        body.replaceSubrange(520..<584, with: reportData)
 
         let publicKey = Bytes(attestationKey.publicKey.rawRepresentation), authData = Bytes(0..<32)
         var report = Bytes(repeating: 0, count: 384)
@@ -154,13 +158,15 @@ struct FakeEnclave {
              "event": event.name, "event_payload": hexString(event.payload)]
         }
         let logJSON = try! JSONSerialization.data(withJSONObject: log)
-        return [
+        var bundle: [String: Any] = [
             "ohttp_keys_sha256": hexString(sha256(keyConfig)),
-            "report_data_hex": hexString(signedReportData ?? sha256(keyConfig) + Bytes(repeating: 0, count: 32)),
+            "report_data_hex": hexString(reportData),
             "attested": true,
             "quote": hexString(quote),
             "event_log": String(decoding: logJSON, as: UTF8.self),
         ]
+        if let confinement { bundle["confinement_hash"] = hexString(confinement) }
+        return bundle
     }
 
     func verify(_ bundle: [String: Any]? = nil, reference: EnclaveReference? = nil, now: Date = Date()) throws -> VerifiedEnclave {

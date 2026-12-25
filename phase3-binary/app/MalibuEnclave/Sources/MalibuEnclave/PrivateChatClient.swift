@@ -174,6 +174,43 @@ public actor PrivateChatClient {
         }
     }
 
+    /// Like `send(_:)`, but encrypts `body` only to the enclave `approved`
+    /// names, and never encrypts it again to another one.
+    ///
+    /// Use it when the app runs its own policy on a `VerifiedEnclave` (from
+    /// `verify()`) before sending: the prompt can then reach only the enclave
+    /// that policy accepted. The enclave this client verifies at send time must
+    /// match `approved` in every field but `verifiedAt`: key, confinement hash,
+    /// app, key provider, release (`composeHash`) and measurements. If it does
+    /// not, call `verify()` again, check the new enclave and send to it.
+    ///
+    /// - Parameters:
+    ///   - body: As for `send(_:)`.
+    ///   - approved: The enclave the caller's policy accepted.
+    /// - Throws: `PrivateChatError.requiredKeyNotCurrent` when the enclave this
+    ///   client verifies now is not `approved`; nothing was sent.
+    ///   `PrivateChatError.requiredKeyRefused` when Malibu answers that the
+    ///   enclave no longer holds the key; one copy left, encrypted to the
+    ///   approved key only. Otherwise as for `send(_:)`.
+    public func send(_ body: Data, to approved: VerifiedEnclave) async throws -> PrivateReply {
+        guard !isInvalidated else { throw PrivateChatError.invalidRequest("this client was invalidated") }
+        let request = try ChatRequest(body, model: model)
+        // A local copy: no other task can swap the key this request goes to.
+        let key = try await currentKey()
+        guard key.enclave.isSameEnclave(as: approved) else {
+            throw PrivateChatError.requiredKeyNotCurrent(key.enclave)
+        }
+        do {
+            return try await send(request, to: key)
+        } catch let error as EHBPError where error.code == .keyConfigMismatch {
+            // Forget the key so the next call verifies again; never re-encrypt.
+            if verifiedKey?.enclave.keyConfigSHA256 == key.enclave.keyConfigSHA256 { verifiedKey = nil }
+            throw PrivateChatError.requiredKeyRefused
+        } catch {
+            throw PrivateChatError.wrapping(error)
+        }
+    }
+
     // MARK: - Verified key
 
     private func currentKey() async throws -> VerifiedKey {
@@ -432,6 +469,18 @@ public enum PrivateChatError: Error, Sendable {
     case server(ServerError)
     /// The enclave refused the newly verified key too. Try again later.
     case keyRejected
+    /// `send(_:to:)` only: the enclave this client verified now is not the
+    /// approved one (another key, confinement hash, release or measurement).
+    /// Nothing was sent. The associated value is the enclave verified now;
+    /// check it with the caller-side policy before sending to it.
+    case requiredKeyNotCurrent(VerifiedEnclave)
+    /// `send(_:to:)` only: Malibu answered that the enclave no longer holds
+    /// the approved key, and no reply from the enclave arrived. One copy had
+    /// left, encrypted to the approved key only, so only an enclave the
+    /// caller accepted could read it; it was not encrypted again to any other
+    /// key. The client forgets the key: call `verify()`, check the new enclave
+    /// and send again.
+    case requiredKeyRefused
     /// The reply was not encrypted by the enclave, was altered, or was cut short.
     case invalidReply(String)
     case connection(URLError)

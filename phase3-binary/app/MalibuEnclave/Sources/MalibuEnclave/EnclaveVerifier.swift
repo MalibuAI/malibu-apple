@@ -26,6 +26,7 @@ enum EnclaveVerifier {
         let log = try verifyIdentity(of: quote, eventLog: bundle.event_log, reference: reference)
         return VerifiedEnclave(
             keyConfigSHA256: hexString(sha256(keyConfig)),
+            confinementHash: hexString(quote.reportData.suffix(32)),
             appID: log.appID,
             keyProviderID: log.keyProviderID,
             composeHash: log.composeHash,

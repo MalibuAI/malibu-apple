@@ -32,6 +32,8 @@ enum EnclaveVerifier {
             composeHash: log.composeHash,
             mrtd: hexString(quote.mrtd),
             rtmr: quote.rtmr.map { hexString($0) },
+            tdxQuote: Data(quote.raw),
+            pckCertificateChainPEM: Data(quote.pckChainPEM),
             verifiedAt: now
         )
     }

@@ -21,6 +21,30 @@ final class EnclaveVerifierTests: XCTestCase {
         XCTAssertEqual(verified.rtmr, enclave.registers.map { hexString($0) })
     }
 
+    /// `tdxQuote` is the bundle's quote byte for byte, and `isSameEnclave`
+    /// tells two quotes for the same key and identity apart.
+    func testExposesTheVerifiedQuote() throws {
+        let bundle = enclave.bundle
+        let quote = try XCTUnwrap(hexBytes(bundle["quote"] as! String))
+        let verified = try enclave.verify(bundle)
+        XCTAssertEqual(verified.tdxQuote, Data(quote))
+        let pem = String(decoding: verified.pckCertificateChainPEM, as: UTF8.self)
+        XCTAssertTrue(pem.hasPrefix("-----BEGIN CERTIFICATE-----\n"))
+        XCTAssertEqual(try PCKCertificate.pemChain(Bytes(verified.pckCertificateChainPEM)).count, 3)
+        XCTAssertNotNil(quote.firstRange(of: Bytes(verified.pckCertificateChainPEM)))
+
+        // Zero padding after the signed quote is accepted and kept as served.
+        var padded = bundle
+        padded["quote"] = hexString(quote + Bytes(repeating: 0, count: 16))
+        XCTAssertEqual(try enclave.verify(padded).tdxQuote, Data(quote + Bytes(repeating: 0, count: 16)))
+
+        XCTAssertTrue(try enclave.verify(bundle).isSameEnclave(as: verified))
+        let requoted = try enclave.verify()
+        XCTAssertEqual(requoted.keyConfigSHA256, verified.keyConfigSHA256)
+        XCTAssertNotEqual(requoted.tdxQuote, verified.tdxQuote)
+        XCTAssertFalse(requoted.isSameEnclave(as: verified))
+    }
+
     func testProductionTrustsOnlyIntelAndMalibu() throws {
         let attestation = try JSONSerialization.data(withJSONObject: enclave.bundle)
         assertFails(.certificateChain) {

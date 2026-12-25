@@ -67,7 +67,9 @@ public enum EnclaveVerification: Sendable, Equatable {
 /// An enclave that passed every `EnclaveCheck` on this device.
 ///
 /// Not covered: Intel's TCB level and certificate revocation for the host
-/// platform, which need live Intel collateral. `composeHash` names the release
+/// platform, which need live Intel collateral. A caller-side policy can
+/// appraise them from `tdxQuote` and `pckCertificateChainPEM`, the evidence
+/// these checks passed on. `composeHash` names the release
 /// that is running; it is on the app's allowed list and not revoked. The attestation carries no timestamp, so a recorded
 /// one of an enclave that has since stopped still verifies; only that enclave
 /// ever held the matching private key.
@@ -86,12 +88,26 @@ public struct VerifiedEnclave: Sendable, Equatable {
     public let mrtd: String
     /// RTMR0 to RTMR3.
     public let rtmr: [String]
+    /// The Intel TDX quote these checks verified, byte for byte as Malibu
+    /// served it (any zero padding after the signed quote included). Every
+    /// field above comes from it. Give it to a caller-side appraisal that needs
+    /// the quote itself, for example Intel TCB and collateral checks, instead
+    /// of fetching the attestation again: a second fetch may answer with
+    /// another quote. Malibu serves one quote per key, so `send(_:to:)` also
+    /// requires the enclave it verifies at send time to carry this exact quote.
+    public let tdxQuote: Data
+    /// The PCK certificate chain embedded in `tdxQuote`, as PEM, leaf first.
+    /// It verified to the pinned Intel root; the leaf names the platform (its
+    /// Intel SGX extension carries the FMSPC). Revocation is not checked.
+    public let pckCertificateChainPEM: Data
     /// When this device ran the checks.
     public let verifiedAt: Date
 
-    /// Whether `other` is the same enclave: every field but `verifiedAt`.
+    /// Whether `other` is the same enclave: every field but `verifiedAt`,
+    /// including the exact quote bytes.
     func isSameEnclave(as other: VerifiedEnclave) -> Bool {
-        sameBytes(keyConfigSHA256, other.keyConfigSHA256) && sameBytes(confinementHash, other.confinementHash)
+        tdxQuote == other.tdxQuote
+            && sameBytes(keyConfigSHA256, other.keyConfigSHA256) && sameBytes(confinementHash, other.confinementHash)
             && sameBytes(appID, other.appID) && sameBytes(keyProviderID, other.keyProviderID)
             && sameBytes(composeHash, other.composeHash) && sameBytes(mrtd, other.mrtd)
             && rtmr.count == other.rtmr.count && zip(rtmr, other.rtmr).allSatisfy { sameBytes($0, $1) }

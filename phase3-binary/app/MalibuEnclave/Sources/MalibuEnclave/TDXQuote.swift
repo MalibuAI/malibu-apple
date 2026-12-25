@@ -28,11 +28,16 @@ struct QuoteError: Error {
 /// The signed contents of an Intel TDX quote. A value exists only after
 /// `verify` accepted the quote.
 struct VerifiedTDXQuote {
+    /// The quote exactly as verified, including any zero padding after it.
+    let raw: Bytes
     let version: Int
     let reportData: Bytes
     let mrtd: Bytes
     /// RTMR0 to RTMR3.
     let rtmr: [Bytes]
+    /// The PEM PCK certificate chain the quote embeds, leaf first, as it
+    /// verified to the pinned root.
+    let pckChainPEM: Bytes
 
     /// Verifies an Intel TDX v4/v5 quote offline: the PCK chain to `root`, the
     /// quoting enclave's signature and Intel identity, the attestation key it
@@ -62,10 +67,12 @@ struct VerifiedTDXQuote {
         }
         try checkPolicy(quote.body)
         return VerifiedTDXQuote(
+            raw: raw,
             version: quote.version,
             reportData: Bytes(quote.body[520..<584]),
             mrtd: Bytes(quote.body[136..<184]),
-            rtmr: (0..<4).map { Bytes(quote.body[(328 + 48 * $0)..<(376 + 48 * $0)]) }
+            rtmr: (0..<4).map { Bytes(quote.body[(328 + 48 * $0)..<(376 + 48 * $0)]) },
+            pckChainPEM: quote.pckChain
         )
     }
 

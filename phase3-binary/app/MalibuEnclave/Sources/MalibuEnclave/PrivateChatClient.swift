@@ -181,8 +181,10 @@ public actor PrivateChatClient {
     /// `verify()`) before sending: the prompt can then reach only the enclave
     /// that policy accepted. The enclave this client verifies at send time must
     /// match `approved` in every field but `verifiedAt`: key, confinement hash,
-    /// app, key provider, release (`composeHash`) and measurements. If it does
-    /// not, call `verify()` again, check the new enclave and send to it.
+    /// app, key provider, release (`composeHash`), measurements and the quote
+    /// bytes (`tdxQuote`), so a policy that appraised `approved.tdxQuote`
+    /// covers the enclave the prompt goes to. If it does not, call `verify()`
+    /// again, check the new enclave and send to it.
     ///
     /// - Parameters:
     ///   - body: As for `send(_:)`.
@@ -470,7 +472,7 @@ public enum PrivateChatError: Error, Sendable {
     /// The enclave refused the newly verified key too. Try again later.
     case keyRejected
     /// `send(_:to:)` only: the enclave this client verified now is not the
-    /// approved one (another key, confinement hash, release or measurement).
+    /// approved one (another key, confinement hash, release, measurement or quote).
     /// Nothing was sent. The associated value is the enclave verified now;
     /// check it with the caller-side policy before sending to it.
     case requiredKeyNotCurrent(VerifiedEnclave)

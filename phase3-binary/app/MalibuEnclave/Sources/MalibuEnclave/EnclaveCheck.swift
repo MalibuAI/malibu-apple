@@ -77,7 +77,7 @@ public struct VerifiedEnclave: Sendable, Equatable {
     /// The last 32 bytes of the report data the hardware signed, lowercase hex:
     /// the enclave's confinement hash, or 64 zeros when it declares none. The
     /// first 32 bytes are the key hash above. A caller-side policy can check it
-    /// and then pass `keyConfigSHA256` to `send(_:onlyToKey:)`.
+    /// and then pass this enclave to `send(_:to:)`.
     public let confinementHash: String
     public let appID: String
     public let keyProviderID: String
@@ -88,4 +88,12 @@ public struct VerifiedEnclave: Sendable, Equatable {
     public let rtmr: [String]
     /// When this device ran the checks.
     public let verifiedAt: Date
+
+    /// Whether `other` is the same enclave: every field but `verifiedAt`.
+    func isSameEnclave(as other: VerifiedEnclave) -> Bool {
+        sameBytes(keyConfigSHA256, other.keyConfigSHA256) && sameBytes(confinementHash, other.confinementHash)
+            && sameBytes(appID, other.appID) && sameBytes(keyProviderID, other.keyProviderID)
+            && sameBytes(composeHash, other.composeHash) && sameBytes(mrtd, other.mrtd)
+            && rtmr.count == other.rtmr.count && zip(rtmr, other.rtmr).allSatisfy { sameBytes($0, $1) }
+    }
 }

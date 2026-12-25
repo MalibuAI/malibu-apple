@@ -305,7 +305,7 @@ final class PrivateChatClientTests: XCTestCase {
         XCTAssertEqual(malibu.chats.count, 2)
     }
 
-    // MARK: - Sending only to a required key
+    // MARK: - Sending only to an approved enclave
 
     private func verifiedEnclave(_ client: PrivateChatClient, line: UInt = #line) async throws -> VerifiedEnclave {
         guard case .verified(let enclave) = await client.verify() else {
@@ -315,9 +315,9 @@ final class PrivateChatClientTests: XCTestCase {
         return enclave
     }
 
-    private func onlyToKeyError(_ client: PrivateChatClient, _ key: String, line: UInt = #line) async -> PrivateChatError? {
+    private func approvedSendError(_ client: PrivateChatClient, _ approved: VerifiedEnclave, line: UInt = #line) async -> PrivateChatError? {
         do {
-            _ = try await client.send(body(), onlyToKey: key)
+            _ = try await client.send(body(), to: approved)
             XCTFail("send succeeded", line: line)
         } catch {
             if let error = error as? PrivateChatError { return error }
@@ -326,59 +326,94 @@ final class PrivateChatClientTests: XCTestCase {
         return nil
     }
 
-    func testOnlyToKeySendsOnceToTheRequiredKey() async throws {
+    private var paths: [String] { malibu.requests.map { $0.request.url!.lastPathComponent } }
+
+    func testApprovedSendsOnceToTheApprovedEnclave() async throws {
         malibu.reply = [Data("data: x\n\n".utf8)]
+        let confinement = Bytes(repeating: 0x5c, count: 32)
+        malibu.enclave.confinement = confinement
         let client = try malibu.client()
         let enclave = try await verifiedEnclave(client)
-        XCTAssertEqual(enclave.confinementHash, String(repeating: "0", count: 64))
-        let reply = try await client.send(body(), onlyToKey: enclave.keyConfigSHA256.uppercased())
+        XCTAssertEqual(enclave.confinementHash, hexString(confinement))
+        let reply = try await client.send(body(), to: enclave)
         XCTAssertEqual(reply.enclave, enclave)
         _ = try await read(reply)
-        XCTAssertEqual(malibu.requests.map { $0.request.url!.lastPathComponent }, ["hpke-keys", "attestation", "completions"])
+        XCTAssertEqual(paths, ["hpke-keys", "attestation", "completions"])
         let chat = try XCTUnwrap(malibu.chats.first)
         XCTAssertNoThrow(try malibu.server.decryptFullRequest(
             encapsulatedKeyHeaderValues: [chat.request.value(forHTTPHeaderField: "Ehbp-Encapsulated-Key")!], encryptedBody: chat.body))
     }
 
-    func testOnlyToKeySendsNothingWhenAnotherKeyIsVerified() async throws {
-        let client = try malibu.client()
-        let enclave = try await verifiedEnclave(client)
-        guard case .requiredKeyNotCurrent(let current)? = await onlyToKeyError(client, String(repeating: "cd", count: 32)) else {
-            return XCTFail()
+    /// After the key lifetime the re-check may accept another attestation for
+    /// the same key: a different confinement hash or release is refused.
+    func testApprovedRefusesTheSameKeyWithAnotherIdentity() async throws {
+        let next = String(repeating: "33", count: 32)
+        let changes: [(String, (inout FakeEnclave) -> Void)] = [
+            ("confinement", { $0.confinement = Bytes(repeating: 0x7e, count: 32) }),
+            ("release", { $0.events[4].payload = hexBytes(next)! }),
+        ]
+        for (label, change) in changes {
+            malibu = FakeMalibu()
+            let client = try malibu.client(keyLifetime: .zero, allowed: [FakeMalibu.release, next])
+            let approved = try await verifiedEnclave(client)
+            change(&malibu.enclave)
+            guard case .requiredKeyNotCurrent(let current)? = await approvedSendError(client, approved) else {
+                return XCTFail(label)
+            }
+            XCTAssertEqual(current.keyConfigSHA256, approved.keyConfigSHA256, label)
+            XCTAssertFalse(current.isSameEnclave(as: approved), label)
+            assertNothingSent()
         }
-        XCTAssertEqual(current, enclave)
-        for bad in ["", "abc", String(repeating: "zz", count: 32), String(repeating: "ab", count: 33)] {
-            guard case .invalidRequest? = await onlyToKeyError(client, bad) else { return XCTFail(bad) }
-        }
-        // A key that changed after the caller checked it is refused, not used.
+    }
+
+    func testApprovedSendsNothingWhenTheKeyChanged() async throws {
         let stale = try malibu.client(keyLifetime: .zero)
         let checked = try await verifiedEnclave(stale)
         malibu.rotateKey()
-        guard case .requiredKeyNotCurrent(let rotated)? = await onlyToKeyError(stale, checked.keyConfigSHA256) else {
-            return XCTFail()
-        }
+        guard case .requiredKeyNotCurrent(let rotated)? = await approvedSendError(stale, checked) else { return XCTFail() }
         XCTAssertEqual(rotated.keyConfigSHA256, hexString(sha256(malibu.server.configBytes)))
         assertNothingSent()
     }
 
-    func testOnlyToKeyNeverReencryptsAfterTheEnclaveRefusesTheKey() async throws {
+    /// Another task re-verifies between the caller's policy check and `send`.
+    func testApprovedChecksTheEnclaveVerifiedAtSendTime() async throws {
         malibu.reply = [Data("data: x\n\n".utf8)]
         let client = try malibu.client()
-        let enclave = try await verifiedEnclave(client)
+        let approved = try await verifiedEnclave(client)
+        // The same enclave verified again (only `verifiedAt` differs) still passes.
+        let again = try await verifiedEnclave(client)
+        XCTAssertTrue(again.isSameEnclave(as: approved))
+        _ = try await read(client.send(body(), to: approved))
+        XCTAssertEqual(malibu.chats.count, 1)
+        // A concurrent re-check that now sees another confinement hash replaces
+        // the cached key; the approved send refuses it.
+        malibu.enclave.confinement = Bytes(repeating: 0x42, count: 32)
+        async let concurrent = client.verify()
+        let changed = try await verifiedEnclave(client)
+        _ = await concurrent
+        XCTAssertNotEqual(changed.confinementHash, approved.confinementHash)
+        guard case .requiredKeyNotCurrent(let current)? = await approvedSendError(client, approved) else { return XCTFail() }
+        XCTAssertEqual(current.confinementHash, changed.confinementHash)
+        XCTAssertEqual(malibu.chats.count, 1)
+    }
+
+    func testApprovedNeverReencryptsAfterTheEnclaveRefusesTheKey() async throws {
+        malibu.reply = [Data("data: x\n\n".utf8)]
+        let client = try malibu.client()
+        let approved = try await verifiedEnclave(client)
         malibu.rotateKey()
-        guard case .requiredKeyRefused? = await onlyToKeyError(client, enclave.keyConfigSHA256) else { return XCTFail() }
-        XCTAssertEqual(malibu.requests.map { $0.request.url!.lastPathComponent }, ["hpke-keys", "attestation", "completions"])
-        // The one copy is sealed to the required key, which the new key cannot open.
+        guard case .requiredKeyRefused? = await approvedSendError(client, approved) else { return XCTFail() }
+        XCTAssertEqual(paths, ["hpke-keys", "attestation", "completions"])
+        // The one copy is sealed to the approved key, which the new key cannot open.
         let chat = try XCTUnwrap(malibu.chats.first)
         XCTAssertThrowsError(try malibu.server.decryptFullRequest(
             encapsulatedKeyHeaderValues: [chat.request.value(forHTTPHeaderField: "Ehbp-Encapsulated-Key")!], encryptedBody: chat.body))
-        // The refused key is forgotten: the next send verifies again and
-        // refuses to use the new key until the caller asks for it.
-        guard case .requiredKeyNotCurrent(let current)? = await onlyToKeyError(client, enclave.keyConfigSHA256) else {
-            return XCTFail()
-        }
+        // The refused key is forgotten: the next send fetches the key and the
+        // attestation again, and refuses the new enclave until it is approved.
+        guard case .requiredKeyNotCurrent(let current)? = await approvedSendError(client, approved) else { return XCTFail() }
+        XCTAssertEqual(paths, ["hpke-keys", "attestation", "completions", "hpke-keys", "attestation"])
         XCTAssertEqual(malibu.chats.count, 1)
-        _ = try await read(client.send(body(), onlyToKey: current.keyConfigSHA256))
+        _ = try await read(client.send(body(), to: current))
         XCTAssertEqual(malibu.chats.count, 2)
     }
 

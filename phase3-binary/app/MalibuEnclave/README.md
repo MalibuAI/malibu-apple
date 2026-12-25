@@ -52,22 +52,30 @@ An app that runs its own policy on the enclave before sending uses
 `send(_:to:)` with the `VerifiedEnclave` it checked. The pin binds that
 enclave's identity: key, `confinementHash` (the signed second half of the
 report data), app, key provider, release, measurements and the exact quote
-bytes (`tdxQuote`), but not `verifiedAt`. It encrypts only to that enclave and never encrypts again to
-another one. If the enclave verified now differs in any of those fields, it
-throws `requiredKeyNotCurrent` and sends nothing; if Malibu answers that the
-enclave no longer holds the key, it throws `requiredKeyRefused` after the one
-copy sealed to the approved key. Attestation freshness is not checked: a
-re-check may accept an older attestation, but only one that names the same
-enclave identity.
+bytes (`tdxQuote`), but not `verifiedAt`. It encrypts only to that enclave and
+never encrypts again to another one. If the enclave verified now differs in any
+of those fields, it throws `requiredKeyNotCurrent` and sends nothing; if Malibu
+answers that the enclave no longer holds the key, it throws
+`requiredKeyRefused` after the one copy sealed to the approved key. Attestation
+freshness is not checked: a re-check may accept an older attestation, but only
+one that names the same enclave identity.
 
-`VerifiedEnclave.tdxQuote` is the Intel TDX quote the checks ran on, byte for
-byte, and `pckCertificateChainPEM` is the PEM certificate chain inside it
-(leaf first; the leaf's Intel SGX extension names the platform, including its
-FMSPC). A policy that needs the hardware evidence itself, such as an Intel TCB
-and collateral appraisal, reads it there instead of fetching the attestation
-again, which may answer with another quote. Malibu serves one quote per key,
-and `send(_:to:)` refuses when the enclave verified at send time carries a
-different quote, so appraise the same `VerifiedEnclave` you pass to it.
+`VerifiedEnclave.tdxQuote` is the Intel TDX quote the checks ran on, exactly
+as signed (zero padding after the signature data is dropped), and
+`pckCertificateChainPEM` is the PEM certificate chain inside it (leaf first,
+trailing NUL bytes dropped; the leaf's Intel SGX extension names the platform,
+including its FMSPC). A policy that needs the hardware evidence itself, such as
+an Intel TCB and collateral appraisal, reads it there instead of fetching the
+attestation again, which may answer with another quote. Appraise the same
+`VerifiedEnclave` you pass to `send(_:to:)`.
+
+Malibu normally serves one quote per key, but does not guarantee it: the same
+enclave can be quoted again, and `send(_:to:)` then throws
+`requiredKeyNotCurrent` with the enclave verified now. When
+`current.differsOnlyByQuote(from: approved)` is true, the key, release and
+measurements are unchanged: re-run the policy that needs the quote on
+`current`, then call `send(_:to: current)`. Otherwise treat `current` as a new
+enclave and run the whole policy.
 
 `reply.modelHost` is `.attested` only when the `X-Malibu-TEE` header says so
 *and* the enclave names its evidence in the first event of the encrypted stream.

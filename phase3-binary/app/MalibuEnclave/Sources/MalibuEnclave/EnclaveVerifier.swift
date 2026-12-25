@@ -32,8 +32,9 @@ enum EnclaveVerifier {
             composeHash: log.composeHash,
             mrtd: hexString(quote.mrtd),
             rtmr: quote.rtmr.map { hexString($0) },
-            tdxQuote: Data(quote.raw),
-            pckCertificateChainPEM: Data(quote.pckChainPEM),
+            tdxQuote: Data(quote.signedQuote),
+            // Intel's chain data often ends in a NUL terminator, which is not PEM.
+            pckCertificateChainPEM: Data(quote.pckChainPEM.reversed().drop(while: { $0 == 0 }).reversed()),
             verifiedAt: now
         )
     }

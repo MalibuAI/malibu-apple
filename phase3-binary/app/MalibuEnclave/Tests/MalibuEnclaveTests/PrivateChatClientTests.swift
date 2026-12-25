@@ -434,6 +434,11 @@ final class PrivateChatClientTests: XCTestCase {
         XCTAssertNotEqual(current.tdxQuote, approved.tdxQuote)
         XCTAssertFalse(current.isSameEnclave(as: approved))
         assertNothingSent()
+        // Recovery: only the quote differs, so the caller re-appraises the new
+        // quote and sends to the enclave it now carries.
+        XCTAssertTrue(current.differsOnlyByQuote(from: approved))
+        _ = try await read(client.send(body(), to: current))
+        XCTAssertEqual(malibu.chats.count, 1)
     }
 
     func testApprovedNeverReencryptsAfterTheEnclaveRefusesTheKey() async throws {

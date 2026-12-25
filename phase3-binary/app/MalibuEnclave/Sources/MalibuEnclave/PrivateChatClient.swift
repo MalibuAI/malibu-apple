@@ -183,8 +183,10 @@ public actor PrivateChatClient {
     /// match `approved` in every field but `verifiedAt`: key, confinement hash,
     /// app, key provider, release (`composeHash`), measurements and the quote
     /// bytes (`tdxQuote`), so a policy that appraised `approved.tdxQuote`
-    /// covers the enclave the prompt goes to. If it does not, call `verify()`
-    /// again, check the new enclave and send to it.
+    /// covers the enclave the prompt goes to. If it does not, check the
+    /// enclave `requiredKeyNotCurrent` carries and send to it; when only its
+    /// quote differs (`differsOnlyByQuote(from:)`), re-running the policy that
+    /// needs the quote is enough.
     ///
     /// - Parameters:
     ///   - body: As for `send(_:)`.

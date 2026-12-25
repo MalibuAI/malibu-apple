@@ -21,28 +21,58 @@ final class EnclaveVerifierTests: XCTestCase {
         XCTAssertEqual(verified.rtmr, enclave.registers.map { hexString($0) })
     }
 
-    /// `tdxQuote` is the bundle's quote byte for byte, and `isSameEnclave`
-    /// tells two quotes for the same key and identity apart.
+    /// `tdxQuote` is the bundle's signed quote byte for byte, and
+    /// `isSameEnclave` tells two quotes for the same key and identity apart.
     func testExposesTheVerifiedQuote() throws {
-        let bundle = enclave.bundle
+        var terminated = enclave
+        terminated.pckChainTrailer = [0]
+        let bundle = terminated.bundle
         let quote = try XCTUnwrap(hexBytes(bundle["quote"] as! String))
-        let verified = try enclave.verify(bundle)
+        let verified = try terminated.verify(bundle)
         XCTAssertEqual(verified.tdxQuote, Data(quote))
-        let pem = String(decoding: verified.pckCertificateChainPEM, as: UTF8.self)
-        XCTAssertTrue(pem.hasPrefix("-----BEGIN CERTIFICATE-----\n"))
-        XCTAssertEqual(try PCKCertificate.pemChain(Bytes(verified.pckCertificateChainPEM)).count, 3)
-        XCTAssertNotNil(quote.firstRange(of: Bytes(verified.pckCertificateChainPEM)))
+        // The chain loses Intel's NUL terminator and nothing else.
+        let pem = Bytes(verified.pckCertificateChainPEM)
+        XCTAssertTrue(String(decoding: pem, as: UTF8.self).hasPrefix("-----BEGIN CERTIFICATE-----\n"))
+        XCTAssertEqual(pem.last, 0x0a)
+        XCTAssertEqual(try PCKCertificate.pemChain(pem).count, 3)
+        XCTAssertNotNil(quote.firstRange(of: pem + [0]))
 
-        // Zero padding after the signed quote is accepted and kept as served.
+        // Zero padding after the signed quote is accepted and dropped, so it
+        // cannot make the same quote look like another one.
         var padded = bundle
         padded["quote"] = hexString(quote + Bytes(repeating: 0, count: 16))
-        XCTAssertEqual(try enclave.verify(padded).tdxQuote, Data(quote + Bytes(repeating: 0, count: 16)))
+        let fromPadded = try terminated.verify(padded)
+        XCTAssertEqual(fromPadded.tdxQuote, Data(quote))
+        XCTAssertTrue(fromPadded.isSameEnclave(as: verified))
 
-        XCTAssertTrue(try enclave.verify(bundle).isSameEnclave(as: verified))
-        let requoted = try enclave.verify()
+        XCTAssertTrue(try terminated.verify(bundle).isSameEnclave(as: verified))
+        XCTAssertFalse(try terminated.verify(bundle).differsOnlyByQuote(from: verified))
+        let requoted = try terminated.verify()
         XCTAssertEqual(requoted.keyConfigSHA256, verified.keyConfigSHA256)
         XCTAssertNotEqual(requoted.tdxQuote, verified.tdxQuote)
         XCTAssertFalse(requoted.isSameEnclave(as: verified))
+        XCTAssertTrue(requoted.differsOnlyByQuote(from: verified))
+    }
+
+    /// A different enclave never counts as "only the quote differs".
+    func testDiffersOnlyByQuoteNeedsTheSameIdentity() throws {
+        let verified = try enclave.verify()
+        let changes: [(String, (inout FakeEnclave) -> Void)] = [
+            ("key", { $0.keyConfig = Data("other key".utf8) }),
+            ("confinement", { $0.confinement = Bytes(repeating: 0x7e, count: 32) }),
+            ("release", { $0.events[4].payload = Bytes(repeating: 0x33, count: 32) }),
+            ("measurement", { $0.mrtd = Bytes(repeating: 0xbb, count: 48) }),
+        ]
+        for (label, change) in changes {
+            var other = enclave
+            change(&other)
+            var reference = other.reference
+            reference = EnclaveReference(images: enclave.reference.images + reference.images,
+                                         appID: reference.appID, keyProviderID: reference.keyProviderID)
+            let changed = try other.verify(reference: reference)
+            XCTAssertFalse(changed.differsOnlyByQuote(from: verified), label)
+            XCTAssertFalse(changed.isSameEnclave(as: verified), label)
+        }
     }
 
     func testProductionTrustsOnlyIntelAndMalibu() throws {

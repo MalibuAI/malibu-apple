@@ -88,26 +88,48 @@ public struct VerifiedEnclave: Sendable, Equatable {
     public let mrtd: String
     /// RTMR0 to RTMR3.
     public let rtmr: [String]
-    /// The Intel TDX quote these checks verified, byte for byte as Malibu
-    /// served it (any zero padding after the signed quote included). Every
-    /// field above comes from it. Give it to a caller-side appraisal that needs
-    /// the quote itself, for example Intel TCB and collateral checks, instead
-    /// of fetching the attestation again: a second fetch may answer with
-    /// another quote. Malibu serves one quote per key, so `send(_:to:)` also
-    /// requires the enclave it verifies at send time to carry this exact quote.
+    /// The Intel TDX quote these checks verified: header, TD report and
+    /// signature data exactly as signed. Zero padding Malibu may append after
+    /// the signature data is dropped, so this is the quote a strict appraiser
+    /// expects. Every field above comes from it. Give it to a caller-side
+    /// appraisal that needs the quote itself, for example Intel TCB and
+    /// collateral checks, instead of fetching the attestation again: a second
+    /// fetch may answer with another quote.
+    ///
+    /// `send(_:to:)` requires the enclave it verifies at send time to carry
+    /// this exact quote. Malibu normally serves one quote per key, but that is
+    /// not guaranteed: the same enclave can be quoted again. See
+    /// `differsOnlyByQuote(from:)` for the recovery.
     public let tdxQuote: Data
-    /// The PCK certificate chain embedded in `tdxQuote`, as PEM, leaf first.
-    /// It verified to the pinned Intel root; the leaf names the platform (its
-    /// Intel SGX extension carries the FMSPC). Revocation is not checked.
+    /// The PCK certificate chain embedded in `tdxQuote`, as PEM, leaf first,
+    /// without trailing NUL bytes. It verified to the pinned Intel root; the
+    /// leaf names the platform (its Intel SGX extension carries the FMSPC).
+    /// Revocation is not checked.
     public let pckCertificateChainPEM: Data
     /// When this device ran the checks.
     public let verifiedAt: Date
 
+    /// True when `other` is the same enclave under the same key, but carries
+    /// another quote: every field but `tdxQuote`, `pckCertificateChainPEM` and
+    /// `verifiedAt` matches. This is how `PrivateChatError.requiredKeyNotCurrent`
+    /// looks when the enclave was only quoted again. To recover, run the
+    /// caller-side policy that needs the quote (for example the TCB appraisal)
+    /// on `other`, then call `send(_:to: other)`. False when the quotes are
+    /// equal, and when any other field differs.
+    public func differsOnlyByQuote(from other: VerifiedEnclave) -> Bool {
+        tdxQuote != other.tdxQuote && hasSameIdentity(as: other)
+    }
+
     /// Whether `other` is the same enclave: every field but `verifiedAt`,
     /// including the exact quote bytes.
     func isSameEnclave(as other: VerifiedEnclave) -> Bool {
-        tdxQuote == other.tdxQuote
-            && sameBytes(keyConfigSHA256, other.keyConfigSHA256) && sameBytes(confinementHash, other.confinementHash)
+        tdxQuote == other.tdxQuote && hasSameIdentity(as: other)
+    }
+
+    /// Every field but `tdxQuote`, `pckCertificateChainPEM` (part of the
+    /// quote) and `verifiedAt`.
+    private func hasSameIdentity(as other: VerifiedEnclave) -> Bool {
+        sameBytes(keyConfigSHA256, other.keyConfigSHA256) && sameBytes(confinementHash, other.confinementHash)
             && sameBytes(appID, other.appID) && sameBytes(keyProviderID, other.keyProviderID)
             && sameBytes(composeHash, other.composeHash) && sameBytes(mrtd, other.mrtd)
             && rtmr.count == other.rtmr.count && zip(rtmr, other.rtmr).allSatisfy { sameBytes($0, $1) }

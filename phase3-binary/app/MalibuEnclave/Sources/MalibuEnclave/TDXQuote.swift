@@ -28,8 +28,9 @@ struct QuoteError: Error {
 /// The signed contents of an Intel TDX quote. A value exists only after
 /// `verify` accepted the quote.
 struct VerifiedTDXQuote {
-    /// The quote exactly as verified, including any zero padding after it.
-    let raw: Bytes
+    /// The signed quote: header, TD report and signature data, without any
+    /// zero padding that followed it.
+    let signedQuote: Bytes
     let version: Int
     let reportData: Bytes
     let mrtd: Bytes
@@ -67,7 +68,7 @@ struct VerifiedTDXQuote {
         }
         try checkPolicy(quote.body)
         return VerifiedTDXQuote(
-            raw: raw,
+            signedQuote: quote.signedQuote,
             version: quote.version,
             reportData: Bytes(quote.body[520..<584]),
             mrtd: Bytes(quote.body[136..<184]),
@@ -146,6 +147,8 @@ private struct ParsedQuote {
     let qeReportSignature: Bytes
     let qeAuthData: Bytes
     let pckChain: Bytes
+    /// `raw` without the zero padding after the signature data.
+    let signedQuote: Bytes
 
     static let maxQuoteBytes = 64 * 1024
 
@@ -175,6 +178,7 @@ private struct ParsedQuote {
         guard raw[quote.offset...].allSatisfy({ $0 == 0 }) else {
             throw QuoteError(.parse, "quote has unsigned trailing data")
         }
+        signedQuote = Bytes(raw[..<quote.offset])
 
         signature = try signed.take(64)
         attestationKey = try signed.take(64)

@@ -305,6 +305,83 @@ final class PrivateChatClientTests: XCTestCase {
         XCTAssertEqual(malibu.chats.count, 2)
     }
 
+    // MARK: - Sending only to a required key
+
+    private func verifiedEnclave(_ client: PrivateChatClient, line: UInt = #line) async throws -> VerifiedEnclave {
+        guard case .verified(let enclave) = await client.verify() else {
+            XCTFail("enclave not verified", line: line)
+            throw CancellationError()
+        }
+        return enclave
+    }
+
+    private func onlyToKeyError(_ client: PrivateChatClient, _ key: String, line: UInt = #line) async -> PrivateChatError? {
+        do {
+            _ = try await client.send(body(), onlyToKey: key)
+            XCTFail("send succeeded", line: line)
+        } catch {
+            if let error = error as? PrivateChatError { return error }
+            XCTFail("unexpected error \(error)", line: line)
+        }
+        return nil
+    }
+
+    func testOnlyToKeySendsOnceToTheRequiredKey() async throws {
+        malibu.reply = [Data("data: x\n\n".utf8)]
+        let client = try malibu.client()
+        let enclave = try await verifiedEnclave(client)
+        XCTAssertEqual(enclave.confinementHash, String(repeating: "0", count: 64))
+        let reply = try await client.send(body(), onlyToKey: enclave.keyConfigSHA256.uppercased())
+        XCTAssertEqual(reply.enclave, enclave)
+        _ = try await read(reply)
+        XCTAssertEqual(malibu.requests.map { $0.request.url!.lastPathComponent }, ["hpke-keys", "attestation", "completions"])
+        let chat = try XCTUnwrap(malibu.chats.first)
+        XCTAssertNoThrow(try malibu.server.decryptFullRequest(
+            encapsulatedKeyHeaderValues: [chat.request.value(forHTTPHeaderField: "Ehbp-Encapsulated-Key")!], encryptedBody: chat.body))
+    }
+
+    func testOnlyToKeySendsNothingWhenAnotherKeyIsVerified() async throws {
+        let client = try malibu.client()
+        let enclave = try await verifiedEnclave(client)
+        guard case .requiredKeyNotCurrent(let current)? = await onlyToKeyError(client, String(repeating: "cd", count: 32)) else {
+            return XCTFail()
+        }
+        XCTAssertEqual(current, enclave)
+        for bad in ["", "abc", String(repeating: "zz", count: 32), String(repeating: "ab", count: 33)] {
+            guard case .invalidRequest? = await onlyToKeyError(client, bad) else { return XCTFail(bad) }
+        }
+        // A key that changed after the caller checked it is refused, not used.
+        let stale = try malibu.client(keyLifetime: .zero)
+        let checked = try await verifiedEnclave(stale)
+        malibu.rotateKey()
+        guard case .requiredKeyNotCurrent(let rotated)? = await onlyToKeyError(stale, checked.keyConfigSHA256) else {
+            return XCTFail()
+        }
+        XCTAssertEqual(rotated.keyConfigSHA256, hexString(sha256(malibu.server.configBytes)))
+        assertNothingSent()
+    }
+
+    func testOnlyToKeyNeverReencryptsAfterTheEnclaveRefusesTheKey() async throws {
+        malibu.reply = [Data("data: x\n\n".utf8)]
+        let client = try malibu.client()
+        let enclave = try await verifiedEnclave(client)
+        malibu.rotateKey()
+        guard case .requiredKeyRefused? = await onlyToKeyError(client, enclave.keyConfigSHA256) else { return XCTFail() }
+        XCTAssertEqual(malibu.requests.map { $0.request.url!.lastPathComponent }, ["hpke-keys", "attestation", "completions"])
+        // The one copy is sealed to the required key, which the new key cannot open.
+        let chat = try XCTUnwrap(malibu.chats.first)
+        XCTAssertThrowsError(try malibu.server.decryptFullRequest(
+            encapsulatedKeyHeaderValues: [chat.request.value(forHTTPHeaderField: "Ehbp-Encapsulated-Key")!], encryptedBody: chat.body))
+        // The refused key is forgotten: the next send verifies again and
+        // refuses to use the new key until the caller asks for it.
+        guard case .requiredKeyNotCurrent(let current)? = await onlyToKeyError(client, enclave.keyConfigSHA256) else {
+            return XCTFail()
+        }
+        XCTAssertEqual(malibu.chats.count, 1)
+        _ = try await read(client.send(body(), onlyToKey: current.keyConfigSHA256))
+        XCTAssertEqual(malibu.chats.count, 2)
+    }
+
     func testRejectsInvalidRequestsBeforeAnyTraffic() async throws {
         let client = try malibu.client()
         for bad in [Data(), Data("[]".utf8), Data("{}".utf8), body(model: "other"), Data(#"{"model":"test-model","stream":1}"#.utf8)] {

@@ -48,6 +48,14 @@ If the enclave's key changes during `send` and the new key fails a check,
 `send` throws `enclaveChangedAfterSend`: one copy had already left, encrypted
 to the key verified before. `enclaveNotVerified` means nothing left.
 
+An app that runs its own policy on the enclave before sending uses
+`send(_:onlyToKey:)` with the `keyConfigSHA256` of the `VerifiedEnclave` it
+checked (`confinementHash` is the signed second half of the report data). It
+encrypts only to that key and never encrypts again to another one. If the key
+verified now differs, it throws `requiredKeyNotCurrent` and sends nothing; if
+Malibu answers that the enclave no longer holds the key, it throws
+`requiredKeyRefused` after the one copy sealed to the required key.
+
 `reply.modelHost` is `.attested` only when the `X-Malibu-TEE` header says so
 *and* the enclave names its evidence in the first event of the encrypted stream.
 The header alone proves nothing, because anyone on the way could write it. A

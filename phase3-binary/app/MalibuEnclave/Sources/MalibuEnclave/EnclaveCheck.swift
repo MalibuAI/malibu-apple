@@ -74,6 +74,11 @@ public enum EnclaveVerification: Sendable, Equatable {
 public struct VerifiedEnclave: Sendable, Equatable {
     /// SHA-256 of the key configuration the hardware vouches for, lowercase hex.
     public let keyConfigSHA256: String
+    /// The last 32 bytes of the report data the hardware signed, lowercase hex:
+    /// the enclave's confinement hash, or 64 zeros when it declares none. The
+    /// first 32 bytes are the key hash above. A caller-side policy can check it
+    /// and then pass `keyConfigSHA256` to `send(_:onlyToKey:)`.
+    public let confinementHash: String
     public let appID: String
     public let keyProviderID: String
     /// SHA-256 of the deployed app definition, from the replayed event log.

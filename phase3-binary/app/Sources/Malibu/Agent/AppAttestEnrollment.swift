@@ -114,6 +114,16 @@ struct AppAttestEnrollmentStore: @unchecked Sendable {
         defaults.string(forKey: key("invalidKeyID", providerID)) == keyID
     }
 
+    /// When the privacy attestor last treated a key as unusable after repeated
+    /// assertion failures, which limits how often that can rotate keys.
+    func failureRotationAt(_ providerID: String) -> Date? {
+        defaults.object(forKey: key("failureRotationAt", providerID)) as? Date
+    }
+
+    func setFailureRotationAt(_ date: Date, for providerID: String) {
+        defaults.set(date, forKey: key("failureRotationAt", providerID))
+    }
+
     static func validKeyID(_ value: String) -> Bool {
         guard let data = Data(base64Encoded: value) else { return false }
         return data.count == 32 && data.base64EncodedString() == value

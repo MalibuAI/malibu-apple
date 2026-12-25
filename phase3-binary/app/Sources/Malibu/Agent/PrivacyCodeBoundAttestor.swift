@@ -142,6 +142,15 @@ struct KernelPrivacyCodeBoundPeerInspector: PrivacyCodeBoundPeerInspecting {
 final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
     /// At most one assertion per this interval for each statement version.
     static let minimumInterval: TimeInterval = 1
+    /// Consecutive assertion failures with one key, spread over at least
+    /// `keyFailureMinimumSpan`, after which the key is treated as unusable even
+    /// when the error does not say why (the Secure Enclave cause can arrive
+    /// without its underlying error). Postures come about once a minute.
+    static let keyFailureThreshold = 5
+    static let keyFailureMinimumSpan: TimeInterval = 5 * 60
+    /// At most one such failure-based rotation per provider in this interval,
+    /// so a lasting outage that is not the key cannot churn keys.
+    static let keyFailureRotationInterval: TimeInterval = 6 * 60 * 60
 
     let teamID: String
     let keyService: any AppAttestKeyService
@@ -154,6 +163,8 @@ final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
     /// stacking them up.
     private var assertionInFlight = false
     private var onKeyInvalid: (@Sendable (String) -> Void)?
+    /// The current run of failed assertions with one key.
+    private var failureStreak: (keyID: String, count: Int, firstAt: Date)?
 
     init(
         teamID: String,
@@ -206,6 +217,71 @@ final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
         return false
     }
 
+    /// Whether a failed assertion counts toward treating its key as unusable.
+    /// Errors that name another cause (no server, unsupported, bad input,
+    /// cancellation) never do.
+    static func countsTowardUnusableKey(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        let ns = error as NSError
+        guard ns.domain == DCError.errorDomain else { return true }
+        switch ns.code {
+        case DCError.Code.serverUnavailable.rawValue,
+             DCError.Code.featureUnsupported.rawValue,
+             DCError.Code.invalidInput.rawValue:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Error domain and code only, of the error and of its underlying error:
+    /// descriptions can name the key and are never logged.
+    static func errorSummary(_ error: Error) -> String {
+        let ns = error as NSError
+        var summary = "domain=\(ns.domain) code=\(ns.code)"
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+            summary += " underlying_domain=\(underlying.domain) underlying_code=\(underlying.code)"
+        }
+        return summary
+    }
+
+    /// Records one failed assertion with keyID and reports whether the key
+    /// should now be treated as unusable.
+    private func recordAssertionFailure(_ keyID: String, providerID: String, error: Error, at date: Date) -> Bool {
+        guard Self.countsTowardUnusableKey(error) else { return false }
+        let streak: (keyID: String, count: Int, firstAt: Date) = lock.withLock {
+            if let current = failureStreak, current.keyID == keyID {
+                failureStreak = (keyID, current.count + 1, current.firstAt)
+            } else {
+                failureStreak = (keyID, 1, date)
+            }
+            return failureStreak!
+        }
+        guard streak.count >= Self.keyFailureThreshold,
+              date.timeIntervalSince(streak.firstAt) >= Self.keyFailureMinimumSpan else {
+            return false
+        }
+        if let last = store.failureRotationAt(providerID), date.timeIntervalSince(last) < Self.keyFailureRotationInterval {
+            return false
+        }
+        store.setFailureRotationAt(date, for: providerID)
+        lock.withLock { failureStreak = nil }
+        return true
+    }
+
+    private func recordAssertionSuccess(_ keyID: String) {
+        lock.withLock {
+            if failureStreak?.keyID == keyID { failureStreak = nil }
+        }
+    }
+
+    private func invalidate(_ keyID: String, providerID: String, cause: String) {
+        store.markKeyInvalid(keyID, for: providerID)
+        let notify = lock.withLock { onKeyInvalid }
+        notify?(providerID)
+        NSLog("[malibu] privacy_code_bound_attestor key_invalid cause=%@", cause)
+    }
+
     /// version is the one of the channel the request arrived on.
     func handle(_ object: [String: Any], peer: PrivacyCodeBoundPeer?, version: PrivacyCodeBoundStatementVersion = .v1) async -> PrivacyCodeBoundReply {
         guard keyService.isSupported else { return .unavailable(reason: "unsupported") }
@@ -252,16 +328,19 @@ final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
         do {
             assertion = try await keyService.generateAssertion(keyID, clientDataHash: clientDataHash)
         } catch {
+            let summary = Self.errorSummary(error)
             if Self.isUnusableKeyError(error) {
-                let ns = error as NSError
-                store.markKeyInvalid(keyID, for: request.providerID)
-                let notify = lock.withLock { onKeyInvalid }
-                notify?(request.providerID)
-                NSLog("[malibu] privacy_code_bound_attestor key_invalid domain=%@ code=%ld", ns.domain, ns.code)
+                invalidate(keyID, providerID: request.providerID, cause: "unusable_key_error \(summary)")
+                return .unavailable(reason: "key_invalid")
+            }
+            NSLog("[malibu] privacy_code_bound_attestor assertion_failed %@", summary)
+            if recordAssertionFailure(keyID, providerID: request.providerID, error: error, at: checkedAt) {
+                invalidate(keyID, providerID: request.providerID, cause: "repeated_assertion_failures \(summary)")
                 return .unavailable(reason: "key_invalid")
             }
             return .unavailable(reason: "assertion_failed")
         }
+        recordAssertionSuccess(keyID)
         guard (1...PrivacyCodeBoundConstants.maxAssertionBytes).contains(assertion.count) else {
             return .unavailable(reason: "assertion_failed")
         }

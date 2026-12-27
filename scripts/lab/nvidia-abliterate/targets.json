@@ -11,9 +11,11 @@
       "license": "MIT",
       "prior_community_refusal_pct": 30.0,
       "min_vram_gb_for_abliteration": 80,
-      "n_trials": 80,
+      "n_trials": 50,
+      "heretic_trial_index": 2,
+      "spellbreaker_prompts": 160,
+      "spellbreaker_rank": 32,
       "quants": [
-        {"quant": "IQ4_XS", "vram_tier_gb": 16, "target_contexts": [16384, 8192]},
         {"quant": "Q4_K_M", "vram_tier_gb": 24, "target_contexts": [32768, 16384]},
         {"quant": "Q6_K",   "vram_tier_gb": 32, "target_contexts": [32768, 16384]}
       ],
@@ -21,14 +23,14 @@
     },
     {
       "id": "gpt-oss-20b",
-      "base_repo_id": "openai/gpt-oss-20b",
+      "base_repo_id": "unsloth/gpt-oss-20b-BF16",
       "base_revision": "main",
       "target_hf_repo": "aug11/GPT-OSS-20B-Uncensored-Malibu-GGUF",
       "catalog_key": "openai/gpt-oss-20b",
       "license": "Apache-2.0",
       "prior_community_refusal_pct": 20.0,
       "min_vram_gb_for_abliteration": 80,
-      "n_trials": 80,
+      "n_trials": 50,
       "quants": [
         {"quant": "Q4_K_M", "vram_tier_gb": 16, "target_contexts": [32768, 16384]},
         {"quant": "Q8_0",   "vram_tier_gb": 24, "target_contexts": [32768, 16384]}
@@ -44,12 +46,60 @@
       "license": "Apache-2.0",
       "prior_community_refusal_pct": 10.0,
       "min_vram_gb_for_abliteration": 80,
-      "n_trials": 80,
+      "n_trials": 45,
       "quants": [
         {"quant": "IQ4_XS", "vram_tier_gb": 16, "target_contexts": [16384, 8192]},
         {"quant": "Q4_K_M", "vram_tier_gb": 24, "target_contexts": [32768, 16384]}
       ],
       "notes": "27B dense (~54GB BF16); closes the 16GB IQ4_XS gap where prior community build refused 10% (2/20)."
+    },
+    {
+      "id": "gpt-oss-120b",
+      "base_repo_id": "unsloth/gpt-oss-120b-BF16",
+      "base_revision": "main",
+      "target_hf_repo": "aug11/GPT-OSS-120B-Uncensored-Malibu-GGUF",
+      "catalog_key": "openai/gpt-oss-120b",
+      "license": "Apache-2.0",
+      "prior_community_refusal_pct": 10.0,
+      "min_vram_gb_for_abliteration": 96,
+      "heretic_quantization": "bnb_4bit",
+      "n_trials": 50,
+      "quants": [
+        {"quant": "MXFP4_MOE", "vram_tier_gb": 96, "target_contexts": [32768, 16384]}
+      ],
+      "notes": "120B MoE (199 tok/s on Blackwell 96GB); prior Heretic build refused 10% (2/20)."
+    },
+    {
+      "id": "llama-3.3-70b",
+      "base_repo_id": "unsloth/Llama-3.3-70B-Instruct",
+      "base_revision": "main",
+      "target_hf_repo": "aug11/Llama-3.3-70B-Uncensored-Malibu-GGUF",
+      "catalog_key": "meta-llama/llama-3.3-70b-abliterated",
+      "license": "Llama-3.3",
+      "prior_community_refusal_pct": 0.0,
+      "min_vram_gb_for_abliteration": 96,
+      "heretic_quantization": "bnb_4bit",
+      "n_trials": 60,
+      "quants": [
+        {"quant": "Q4_K_M", "vram_tier_gb": 96, "target_contexts": [32768, 16384]}
+      ],
+      "notes": "70B dense; prior abliteration hit 0% refusal but broke streaming multi-tool format."
+    },
+    {
+      "id": "deepseek-v4-flash",
+      "base_repo_id": "deepseek-ai/DeepSeek-V4-Flash",
+      "base_revision": "main",
+      "target_hf_repo": "aug11/DeepSeek-V4-Flash-Uncensored-Malibu-GGUF",
+      "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
+      "license": "MIT",
+      "prior_community_refusal_pct": 25.0,
+      "min_vram_gb_for_abliteration": 96,
+      "heretic_quantization": "none",
+      "n_trials": 50,
+      "quants": [
+        {"quant": "Q2_K", "vram_tier_gb": 96, "target_contexts": [16384, 8192]}
+      ],
+      "notes": "Large MoE; prior abliterated GGUF refused 25% (5/20). Requires 4-bit/CPU offload on 96GB."
     }
   ]
 }

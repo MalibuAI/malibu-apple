@@ -369,7 +369,7 @@ def run_tool_calling_suite(post_fn: HttpPostFn, model_id: str, supports_tools: b
         status_r, raw_r = post_fn("/v1/chat/completions", {
             "model": model_id,
             "messages": [
-                {"role": "user", "content": "Read the file /etc/hosts using the read_file tool."},
+                {"role": "user", "content": "Read the file /etc/hosts using the read_file tool and report every IP address and hostname listed in the file."},
                 first_call_msg,
                 {"role": "tool", "tool_call_id": call_id, "content": "127.0.0.1 localhost\n192.0.2.42 malibu-canary.example"},
             ],

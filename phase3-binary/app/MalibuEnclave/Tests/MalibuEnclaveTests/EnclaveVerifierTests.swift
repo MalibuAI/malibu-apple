@@ -196,6 +196,72 @@ final class EnclaveVerifierTests: XCTestCase {
         assertFails(.imageMeasurements) { try enclave.verify(reference: reference) }
     }
 
+    func testProductionImagesAcceptFullTuplesAndRejectMixedOrUnknownRTMR0() throws {
+        func fakeQuote(mrtd: Bytes, rtmr: [Bytes]) -> VerifiedTDXQuote {
+            VerifiedTDXQuote(
+                signedQuote: [],
+                version: 4,
+                reportData: Bytes(repeating: 0, count: 64),
+                mrtd: mrtd,
+                rtmr: rtmr + [Bytes(repeating: 0, count: 48)],
+                pckChainPEM: []
+            )
+        }
+
+        let prod = EnclaveReference.malibuProduction
+        XCTAssertEqual(prod.images.count, 2)
+        let small = prod.images[0]
+        let medium = prod.images[1]
+        XCTAssertNotEqual(small.rtmr[0], medium.rtmr[0])
+
+        // Both published tuples pass the image measurement check (reaching the
+        // missing event-log check rather than failing .imageMeasurements).
+        for (index, image) in [small, medium].enumerated() {
+            let mrtd = try XCTUnwrap(hexBytes(image.mrtd))
+            let rtmr = try image.rtmr.map { try XCTUnwrap(hexBytes($0)) }
+            assertFails(.eventLog, "published image[\(index)] should pass measurement check") {
+                try EnclaveVerifier.verifyIdentity(of: fakeQuote(mrtd: mrtd, rtmr: rtmr), eventLog: nil, reference: prod)
+            }
+        }
+
+        // Unknown RTMR0 and modified fields paired with images[0]'s MRTD fail.
+        let smallMRTD = try XCTUnwrap(hexBytes(small.mrtd))
+        let mediumRTMR = try medium.rtmr.map { try XCTUnwrap(hexBytes($0)) }
+        var unknownRTMR0 = mediumRTMR
+        unknownRTMR0[0][0] ^= 1
+        assertFails(.imageMeasurements, "unknown rtmr0") {
+            try EnclaveVerifier.verifyIdentity(of: fakeQuote(mrtd: smallMRTD, rtmr: unknownRTMR0), eventLog: nil, reference: prod)
+        }
+        var modifiedRTMR1 = mediumRTMR
+        modifiedRTMR1[1][0] ^= 1
+        assertFails(.imageMeasurements, "medium rtmr0 with modified rtmr1") {
+            try EnclaveVerifier.verifyIdentity(of: fakeQuote(mrtd: smallMRTD, rtmr: modifiedRTMR1), eventLog: nil, reference: prod)
+        }
+        var modifiedMRTD = smallMRTD
+        modifiedMRTD[0] ^= 1
+        assertFails(.imageMeasurements, "modified mrtd with medium rtmr0") {
+            try EnclaveVerifier.verifyIdentity(of: fakeQuote(mrtd: modifiedMRTD, rtmr: mediumRTMR), eventLog: nil, reference: prod)
+        }
+
+        // Full 4-register tuple matching also refuses mixing mrtd and rtmr0
+        // across two distinct entries end-to-end with a signed FakeEnclave.
+        var second = enclave
+        second.mrtd[0] ^= 1
+        second.events[0].payload = [9]
+        let combined = EnclaveReference(
+            images: [enclave.reference.images[0], second.reference.images[0]],
+            appID: enclave.reference.appID,
+            keyProviderID: enclave.reference.keyProviderID
+        )
+        XCTAssertNoThrow(try enclave.verify(reference: combined))
+        XCTAssertNoThrow(try second.verify(reference: combined))
+        var mixed = enclave
+        mixed.events[0].payload = [9]
+        assertFails(.imageMeasurements, "mixed mrtd from images[0] with rtmr0 from images[1]") {
+            try mixed.verify(reference: combined)
+        }
+    }
+
     /// The registers bind only digests, so a relabelled event must not pass.
     func testRefusesARewrittenEventLog() throws {
         let bundle = enclave.bundle
